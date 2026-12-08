@@ -13,7 +13,7 @@ name: security
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, compat-2026.08]
   push:
     branches: [main]
   schedule:

@@ -6,7 +6,15 @@
 # Image tags published:
 #   ghcr.io/coaxk/subarr-subgen:<UPSTREAM>-r<REV>   (immutable)
 #   ghcr.io/coaxk/subarr-subgen:<UPSTREAM>          (latest -r* for this upstream)
-#   ghcr.io/coaxk/subarr-subgen:latest              (moves on every release)
+#
+# COMPAT LINE (branch compat-2026.08): this copy of the workflow does NOT
+# publish :latest and does NOT mark its GitHub Release as the latest one.
+# main moved to upstream 2026.12.4 (v5.0, image 2026.12.4-r1); this branch
+# exists only for security rebuilds of the 2026.08.1 base while :stable still
+# points at it. A tag push runs the workflow file at the tagged commit, so a
+# release cut from this branch with the main copy of this file would move
+# :latest BACK to the old base. It also keeps its own build cache ref, so a
+# rebuild here does not replace the layers main releases reuse.
 #
 # :stable is NOT moved here — that's a manual promotion after 7-day soak,
 # done via workflow_dispatch on a separate `promote-stable.yml` (TODO).
@@ -96,7 +104,6 @@ jobs:
           echo "rev=$REV" >> $GITHUB_OUTPUT
           echo "image_full=ghcr.io/coaxk/subarr-subgen:${VERSION}" >> $GITHUB_OUTPUT
           echo "image_upstream=ghcr.io/coaxk/subarr-subgen:${UPSTREAM}" >> $GITHUB_OUTPUT
-          echo "image_latest=ghcr.io/coaxk/subarr-subgen:latest" >> $GITHUB_OUTPUT
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       # Note: linux/arm64 builds are deliberately out of scope for v1.0.
@@ -159,13 +166,12 @@ jobs:
           tags: |
             ${{ steps.version.outputs.image_full }}
             ${{ steps.version.outputs.image_upstream }}
-            ${{ steps.version.outputs.image_latest }}
           # [#63] Persistent layer cache in GHCR, so an unchanged torch layer is
           # REUSED byte-for-byte and users do not re-download it. Registry, not
           # type=gha: the GHA cache caps at 10 GB and evicts after 7 idle days,
           # which a 7.3 GB image between infrequent releases would hit.
-          cache-from: type=registry,ref=ghcr.io/coaxk/subarr-subgen:buildcache
-          cache-to: type=registry,ref=ghcr.io/coaxk/subarr-subgen:buildcache,mode=max
+          cache-from: type=registry,ref=ghcr.io/coaxk/subarr-subgen:buildcache-compat-2026.08
+          cache-to: type=registry,ref=ghcr.io/coaxk/subarr-subgen:buildcache-compat-2026.08,mode=max
 
       - name: create GitHub release
         # zizmor suggests `gh release create` instead of a third-party action.
@@ -177,6 +183,8 @@ jobs:
           tag_name: ${{ steps.version.outputs.tag }}
           name: ${{ steps.version.outputs.tag }}
           generate_release_notes: true
+          # Compat line: never the repository's "latest" release.
+          make_latest: "false"
           body: |
             **Image**: `${{ steps.version.outputs.image_full }}`
 
