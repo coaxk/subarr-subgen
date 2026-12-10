@@ -16,14 +16,16 @@ pass. faster-whisper backend only; the vanilla kwargs base never recovers.
  subgen.py                                     | 244 +++++++-
  tests/subarr_port/test_gap_recovery.py        | 319 +++++++++++
  tests/subarr_port/test_gap_recovery_merge.py  | 134 +++++
+ .../test_gap_recovery_temperature.py          | 114 ++++
  tests/subarr_port/test_gap_recovery_wiring.py | 535 ++++++++++++++++++
- 4 files changed, 1227 insertions(+), 5 deletions(-)
+ 5 files changed, 1341 insertions(+), 5 deletions(-)
  create mode 100644 tests/subarr_port/test_gap_recovery.py
  create mode 100644 tests/subarr_port/test_gap_recovery_merge.py
+ create mode 100644 tests/subarr_port/test_gap_recovery_temperature.py
  create mode 100644 tests/subarr_port/test_gap_recovery_wiring.py
 
 diff --git a/subgen.py b/subgen.py
-index 83c2d98..d214497 100644
+index 83c2d98..7a1a195 100644
 --- a/subgen.py
 +++ b/subgen.py
 @@ -50,6 +50,7 @@ import asyncio
@@ -148,7 +150,7 @@ index 83c2d98..d214497 100644
 +    stats = {"gaps": 0, "recovered": 0, "dropped_agreement": 0,
 +             "dropped_gates": 0, "dropped_runs": 0, "skipped_short": 0}
 +    dur = len(audio) / sr
-+    call = {**fw_call, "vad_filter": False, "language": language}
++    call = {**fw_call, "vad_filter": False, "language": language, "temperature": 0.0}
 +
 +    def shifted(seg, offset):
 +        words = [types.SimpleNamespace(word=w.word, start=w.start + offset,
@@ -790,6 +792,126 @@ index 0000000..acfc03e
 +    recovered = [W(10.0, 10.4, "two")]
 +    result = subgen._merge_words(first, recovered)
 +    assert [w["word"] for w in result] == ["one", "two"]
+diff --git a/tests/subarr_port/test_gap_recovery_temperature.py b/tests/subarr_port/test_gap_recovery_temperature.py
+new file mode 100644
+index 0000000..77f6a3f
+--- /dev/null
++++ b/tests/subarr_port/test_gap_recovery_temperature.py
+@@ -0,0 +1,114 @@
++import os, sys
++sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
++import subgen
++
++import types
++
++import pytest
++
++# Cases:
++# 1. fw_call has "temperature": [0.0, 0.2, 0.4, 0.6, 0.8, 1.0]: both calls get temperature
++#    equal to 0.0 AND isinstance(kw["temperature"], float) (not a list or tuple).
++# 2. fw_call has "temperature": 0.4: both calls get 0.0.
++# 3. fw_call has no temperature key: both calls get 0.0.
++# 4. fw_call has "temperature": (0.0, 0.2) (a tuple): both calls get the float 0.0.
++# 5. Every other key passes through unchanged: each call's kw equals the given dict with
++#    temperature 0.0, vad_filter False, language "fr" and NO other key added.
++# 6. The caller's fw_call is not modified: it compares equal to a deep copy taken before the
++#    call (temperature list still a list with the same values).
++# 7. No gaps ([]): zero transcribe calls.
++
++
++@pytest.fixture(autouse=True)
++def _pinned_tunables(monkeypatch):
++    for name, value in {
++        "GAP_PAD_SECS": 2.0, "GAP_SHIFT_SECS": 15.0, "GAP_MATCH_TOL_SECS": 1.5,
++        "GAP_MATCH_MIN_SIM": 0.8, "GAP_MIN_WORD_P": 0.6, "GAP_MAX_NO_SPEECH": 0.6,
++        "GAP_RUN_MIN": 4, "GAP_RUN_MAX_WORDS": 6,
++    }.items():
++        monkeypatch.setattr(subgen, name, value)
++
++
++class FakeModel:
++    def __init__(self, per_call_segments):
++        self._per_call = list(per_call_segments)
++        self.calls = []
++
++    def transcribe(self, audio, **kw):
++        self.calls.append((len(audio), kw))
++        i = len(self.calls) - 1
++        segs = self._per_call[i] if i < len(self._per_call) else []
++        return (iter(segs), types.SimpleNamespace())
++
++
++def _audio(seconds):
++    return [0.0] * (seconds * 100)
++
++
++def test_temperature_fallback_list_becomes_float_zero():
++    fw_call = {"temperature": [0.0, 0.2, 0.4, 0.6, 0.8, 1.0]}
++    model = FakeModel([[], []])
++    subgen._recover_gaps(model, _audio(200), [(100, 160)], fw_call, "fr", sr=100)
++    assert len(model.calls) == 2
++    for _, kw in model.calls:
++        assert kw["temperature"] == 0.0
++        assert isinstance(kw["temperature"], float)
++
++
++def test_temperature_scalar_float_becomes_zero():
++    fw_call = {"temperature": 0.4}
++    model = FakeModel([[], []])
++    subgen._recover_gaps(model, _audio(200), [(100, 160)], fw_call, "fr", sr=100)
++    assert len(model.calls) == 2
++    for _, kw in model.calls:
++        assert kw["temperature"] == 0.0
++
++
++def test_temperature_absent_becomes_zero():
++    fw_call = {}
++    model = FakeModel([[], []])
++    subgen._recover_gaps(model, _audio(200), [(100, 160)], fw_call, "fr", sr=100)
++    assert len(model.calls) == 2
++    for _, kw in model.calls:
++        assert kw["temperature"] == 0.0
++
++
++def test_temperature_tuple_becomes_float_zero():
++    fw_call = {"temperature": (0.0, 0.2)}
++    model = FakeModel([[], []])
++    subgen._recover_gaps(model, _audio(200), [(100, 160)], fw_call, "fr", sr=100)
++    assert len(model.calls) == 2
++    for _, kw in model.calls:
++        assert kw["temperature"] == 0.0
++        assert isinstance(kw["temperature"], float)
++
++
++def test_other_keys_pass_through_unchanged():
++    fw_call = {"beam_size": 5, "patience": 1.0,
++               "compression_ratio_threshold": 2.4, "log_prob_threshold": -0.8,
++               "no_speech_threshold": 0.6, "condition_on_previous_text": False,
++               "task": "translate", "temperature": [0.0, 0.2]}
++    expected = {**fw_call, "temperature": 0.0, "vad_filter": False, "language": "fr"}
++    model = FakeModel([[], []])
++    subgen._recover_gaps(model, _audio(200), [(100, 160)], fw_call, "fr", sr=100)
++    assert len(model.calls) == 2
++    for _, kw in model.calls:
++        assert kw == expected
++        assert set(kw) == set(expected)
++
++
++def test_caller_fw_call_not_modified():
++    fw_call = {"beam_size": 5, "temperature": [0.0, 0.2, 0.4, 0.6, 0.8, 1.0]}
++    before = {k: (list(v) if isinstance(v, list) else v) for k, v in fw_call.items()}
++    model = FakeModel([[], []])
++    subgen._recover_gaps(model, _audio(200), [(100, 160)], fw_call, "fr", sr=100)
++    assert fw_call == before
++    assert fw_call["temperature"] == [0.0, 0.2, 0.4, 0.6, 0.8, 1.0]
++    assert isinstance(fw_call["temperature"], list)
++
++
++def test_no_gaps_makes_no_calls():
++    fw_call = {"temperature": [0.0, 0.2]}
++    model = FakeModel([[], []])
++    subgen._recover_gaps(model, _audio(200), [], fw_call, "fr", sr=100)
++    assert model.calls == []
 diff --git a/tests/subarr_port/test_gap_recovery_wiring.py b/tests/subarr_port/test_gap_recovery_wiring.py
 new file mode 100644
 index 0000000..9320b0d
