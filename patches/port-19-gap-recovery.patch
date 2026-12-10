@@ -1,0 +1,1183 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: subarr-subgen <subarr@localhost>
+Date: Thu, 10 Dec 2026 13:25:54 +1100
+Subject: [PATCH] 0072: gap recovery, re-listen to long stretches the first
+ pass left empty
+
+Silero VAD discards speech under loud effects (gunfire, a helicopter rotor)
+and a lower threshold does not bring it back. With GAP_RECOVERY on (default
+off), each stretch of GAP_MIN_SECS or more with no first-pass word is
+transcribed twice with VAD off, the second listen shifted by GAP_SHIFT_SECS,
+and a line is kept only when both listens agree on it and it passes the
+confidence gates and the templated-run filter. Tracks with 5+ channels are
+re-listened on a dialogue-weighted mix. A recovery error keeps the first
+pass. faster-whisper backend only; the vanilla kwargs base never recovers.
+---
+ subgen.py                                     | 236 +++++++-
+ tests/subarr_port/test_gap_recovery.py        | 319 +++++++++++
+ tests/subarr_port/test_gap_recovery_wiring.py | 535 ++++++++++++++++++
+ 3 files changed, 1085 insertions(+), 5 deletions(-)
+ create mode 100644 tests/subarr_port/test_gap_recovery.py
+ create mode 100644 tests/subarr_port/test_gap_recovery_wiring.py
+
+diff --git a/subgen.py b/subgen.py
+index 83c2d98..a677efb 100644
+--- a/subgen.py
++++ b/subgen.py
+@@ -50,6 +50,7 @@ import asyncio
+ import contextvars
+ import ctypes
+ import ctypes.util
++import difflib
+ import gc
+ import hashlib
+ import heapq
+@@ -66,6 +67,7 @@ import sys
+ import tempfile
+ import threading
+ import time
++import types
+ import wave
+ import xml.etree.ElementTree as ET
+ import zlib
+@@ -1249,6 +1251,212 @@ def _drop_unsupported_cues(segments: list, speech: list) -> tuple:
+     return kept, len(segments) - len(kept)
+ 
+ 
++# [PATCH port-19] Gap recovery: re-listen to long stretches the first pass left empty.
++GAP_RECOVERY = convert_to_bool(os.getenv('GAP_RECOVERY', False))
++GAP_MIN_SECS = float(os.getenv('GAP_MIN_SECS', 45))
++GAP_PAD_SECS = float(os.getenv('GAP_PAD_SECS', 2))
++GAP_SHIFT_SECS = float(os.getenv('GAP_SHIFT_SECS', 15))
++GAP_MATCH_TOL_SECS = float(os.getenv('GAP_MATCH_TOL_SECS', 1.5))
++GAP_MATCH_MIN_SIM = float(os.getenv('GAP_MATCH_MIN_SIM', 0.8))
++GAP_MIN_WORD_P = float(os.getenv('GAP_MIN_WORD_P', 0.6))
++GAP_MAX_NO_SPEECH = float(os.getenv('GAP_MAX_NO_SPEECH', 0.6))
++GAP_MIX_SIDE_WEIGHT = float(os.getenv('GAP_MIX_SIDE_WEIGHT', 0.3))
++GAP_RUN_MIN = int(os.getenv('GAP_RUN_MIN', 4))
++GAP_RUN_MAX_WORDS = int(os.getenv('GAP_RUN_MAX_WORDS', 6))
++
++
++def _find_gaps(words: list, duration: float, min_secs: float) -> list:
++    """Stretches of [0, duration] with no word, at least min_secs long. Returns [(start, end)]."""
++    if not words:
++        return []
++    gaps = []
++    first_start = words[0]["start"]
++    if first_start > 0 and first_start >= min_secs:
++        gaps.append((0.0, first_start))
++    max_end = words[0]["end"]
++    for w in words[1:]:
++        if w["start"] > max_end and w["start"] - max_end >= min_secs:
++            gaps.append((max_end, w["start"]))
++        max_end = max(max_end, w["end"])
++    if duration > max_end and duration - max_end >= min_secs:
++        gaps.append((max_end, duration))
++    return gaps
++
++
++def _dialogue_pan(channels: int, side_weight: float) -> "str | None":
++    """ffmpeg pan filter mixing the centre channel with the sides, for >= 5 channel audio."""
++    if channels >= 5:
++        return f"pan=mono|c0=FC+{side_weight:g}*FL+{side_weight:g}*FR"
++    return None
++
++
++def _seg_mean_p(seg) -> float:
++    """Mean word probability of a segment; 0.0 when it has no words."""
++    if not seg.words:
++        return 0.0
++    return sum(w.probability for w in seg.words) / len(seg.words)
++
++
++def _seg_tokens(text: str) -> list:
++    """Normalized non-empty word tokens of a segment's text."""
++    return [t for t in (_norm_word(t) for t in text.split()) if t]
++
++
++def _segments_agree(a, b, tol: float, min_sim: float) -> bool:
++    """Whether two segments cover the same span and say (nearly) the same words."""
++    if not (a.start <= b.end + tol and b.start <= a.end + tol):
++        return False
++    ta, tb = _seg_tokens(a.text), _seg_tokens(b.text)
++    if not ta or not tb:
++        return False
++    return difflib.SequenceMatcher(None, ta, tb).ratio() >= min_sim
++
++
++def _passes_gates(seg, min_p: float, max_no_speech: float, max_cr: float) -> bool:
++    """Whether a recovered segment is confident, non-hallucinated speech."""
++    if not seg.words:
++        return False
++    return (_seg_mean_p(seg) >= min_p
++            and seg.no_speech_prob <= max_no_speech
++            and seg.compression_ratio <= max_cr
++            and not _is_credit(seg.text)
++            and not _is_suspect(seg.text))
++
++
++def _drop_templated_runs(segs: list, run_min: int, max_words: int) -> tuple:
++    """Drop maximal runs of run_min+ consecutive short segments sharing a first word."""
++    kept, dropped = [], 0
++    i, n = 0, len(segs)
++    while i < n:
++        tokens = _seg_tokens(segs[i].text)
++        if not 1 <= len(tokens) <= max_words:
++            kept.append(segs[i])
++            i += 1
++            continue
++        first = tokens[0]
++        j = i + 1
++        while j < n:
++            t = _seg_tokens(segs[j].text)
++            if not 1 <= len(t) <= max_words or t[0] != first:
++                break
++            j += 1
++        if j - i >= run_min:
++            dropped += j - i
++        else:
++            kept.extend(segs[i:j])
++        i = j
++    return kept, dropped
++
++
++def _recover_gaps(model, audio, gaps: list, fw_call: dict, language: str, sr: int = 16000) -> tuple:
++    """Re-transcribe empty stretches twice and keep only what both listens agree on."""
++    stats = {"gaps": 0, "recovered": 0, "dropped_agreement": 0,
++             "dropped_gates": 0, "dropped_runs": 0, "skipped_short": 0}
++    dur = len(audio) / sr
++    call = {**fw_call, "vad_filter": False, "language": language}
++
++    def shifted(seg, offset):
++        words = [types.SimpleNamespace(word=w.word, start=w.start + offset,
++                                       end=w.end + offset, probability=w.probability)
++                 for w in (seg.words or [])]
++        return types.SimpleNamespace(start=seg.start + offset, end=seg.end + offset,
++                                     text=seg.text, avg_logprob=seg.avg_logprob,
++                                     no_speech_prob=seg.no_speech_prob,
++                                     compression_ratio=seg.compression_ratio, words=words)
++
++    out = []
++    for gs, ge in gaps:
++        stats["gaps"] += 1
++        s1 = max(0.0, gs - GAP_PAD_SECS)
++        e = min(dur, ge + GAP_PAD_SECS)
++        s2 = s1 + GAP_SHIFT_SECS
++        if e - s2 < 1.0:
++            stats["skipped_short"] += 1
++            continue
++        i1, i2, j = int(round(s1 * sr)), int(round(s2 * sr)), int(round(e * sr))
++        segs1, _ = model.transcribe(audio[i1:j], **call)
++        segs2, _ = model.transcribe(audio[i2:j], **call)
++        listen1 = [shifted(seg, s1) for seg in list(segs1)]
++        listen2 = [shifted(seg, s2) for seg in list(segs2)]
++        kept = []
++        for seg in listen1:
++            if not any(_segments_agree(seg, other, GAP_MATCH_TOL_SECS, GAP_MATCH_MIN_SIM)
++                       for other in listen2):
++                stats["dropped_agreement"] += 1
++            elif not _passes_gates(seg, GAP_MIN_WORD_P, GAP_MAX_NO_SPEECH,
++                                   fw_call.get("compression_ratio_threshold", 2.4)):
++                stats["dropped_gates"] += 1
++            else:
++                kept.append(seg)
++        kept, n = _drop_templated_runs(kept, GAP_RUN_MIN, GAP_RUN_MAX_WORDS)
++        stats["dropped_runs"] += n
++        stats["recovered"] += len(kept)
++        for w in extract_words(kept):
++            mid = (w["start"] + w["end"]) / 2
++            if gs < mid < ge:
++                out.append(w)
++    out.sort(key=lambda w: w["start"])
++    return out, stats
++
++
++def _merge_words(first: list, recovered: list) -> list:
++    """Merge first-pass and recovered words in time order; first-pass words win ties."""
++    return sorted(first + recovered, key=lambda w: w["start"])
++
++
++def _first_pass_audio(data):
++    """Decode `data` to 16 kHz audio samples for faster-whisper."""
++    from faster_whisper import decode_audio
++    return decode_audio(data, sampling_rate=16000)
++
++
++def _decode_mixed(file_path: str, track: dict, multi_track: bool, side_weight: float):
++    """Decode one track mixed to mono with the dialogue pan filter; None under 5 channels or on an ffmpeg error."""
++    pan = _dialogue_pan(track.get("channels", 0), side_weight)
++    if pan is None:
++        return None
++    af = pan
++    if multi_track:
++        lead = _track_lead_seconds(file_path, track["index"])
++        if lead > 0.02:
++            af += f",adelay={round(lead * 1000)}:all=1"
++    try:
++        out, _ = ffmpeg.input(file_path).output("pipe:", map=f"0:{track['index']}", format="wav", ac=1, ar=16000, af=af, loglevel="quiet").run(capture_stdout=True, capture_stderr=True)
++    except ffmpeg.Error:
++        logging.warning(f"Gap recovery: dialogue mix failed for {os.path.basename(file_path)}, using the plain mix")
++        return None
++    return wav_bytes_to_numpy(out)
++
++
++def _recovery_audio(file_path: str, audio_tracks, language, plain):
++    """The dialogue mix for gap recovery, or `plain` when it is not available."""
++    tracks = audio_tracks if audio_tracks is not None else get_audio_tracks(file_path)
++    track = _pick_audio_track(tracks, language) if len(tracks) > 1 else (tracks[0] if tracks else None)
++    if track is None or track.get("channels", 0) < 5:
++        return plain
++    mixed = _decode_mixed(file_path, track, len(tracks) > 1, GAP_MIX_SIDE_WEIGHT)
++    if mixed is None:
++        return plain
++    if abs(len(mixed) - len(plain)) > 16000:
++        logging.info(f"Gap recovery: dialogue mix length differs from the first pass for {os.path.basename(file_path)}, using the plain mix")
++        return plain
++    return mixed
++
++
++def _run_gap_recovery(model, words: list, audio, get_recovery_audio, fw_call: dict, language: str, display_name: str) -> list:
++    """Re-listen to the gaps in `words`, merge what is found and log a summary."""
++    gaps = _find_gaps(words, len(audio) / 16000, GAP_MIN_SECS)
++    if not gaps:
++        return words
++    try:
++        recovered, stats = _recover_gaps(model, get_recovery_audio(), gaps, fw_call, language)
++        logging.info(f"Gap recovery for {display_name}: {stats['gaps']} gap(s), {stats['recovered']} cue(s) recovered, dropped {stats['dropped_agreement']} by agreement, {stats['dropped_gates']} by gates, {stats['dropped_runs']} as runs")
++        return _merge_words(words, recovered)
++    except Exception as e:
++        logging.warning(f"Gap recovery failed for {display_name}, keeping the first pass: {e}")
++        return words
++
++
+ def _quality_report(segments: list, duration: float, removed: dict, display_name: str = "") -> dict:
+     """Summarize a finished job and log a warning when the result looks wrong."""
+     words = sum(len(s["text"].split()) for s in segments)
+@@ -2216,9 +2424,15 @@ def asr_task_worker(task_data: dict) -> None:
+             else:
+                 audio = np.frombuffer(file_content, np.int16).flatten().astype(np.float32) / 32768.0
+ 
++            recover = GAP_RECOVERY and not vanilla
++            if recover and (audio_path or encode):
++                audio = _first_pass_audio(audio)
++
+             fw_segments_gen, info = model.transcribe(audio, **fw_call)
+             fw_segments = _consume_segments_with_progress(fw_segments_gen, info, display_name)
+             words = extract_words(fw_segments)
++            if recover:
++                words = _run_gap_recovery(model, words, audio, lambda: audio, fw_call, info.language, display_name)
+             result = TranscriptionResult(
+                 segments=split_segments(words, display_name),
+                 language=info.language,
+@@ -3552,9 +3766,14 @@ def gen_subtitles(file_path: str, transcription_type: str, force_language: Langu
+                 "condition_on_previous_text": False,
+             }, force_language.to_iso_639_1(), kwargs_override)
+ 
++            if GAP_RECOVERY:
++                data = _first_pass_audio(data)
++
+             fw_segments_gen, info = model.transcribe(data, **fw_call)
+             fw_segments = _consume_segments_with_progress(fw_segments_gen, info, display_name)
+             words = extract_words(fw_segments)
++            if GAP_RECOVERY:
++                words = _run_gap_recovery(model, words, data, lambda: _recovery_audio(file_path, audio_tracks, force_language, data), fw_call, info.language, display_name)
+             result = TranscriptionResult(
+                 segments=split_segments(words, display_name),
+                 language=info.language,
+@@ -3647,6 +3866,17 @@ def name_subtitle(file_path: str, language: LanguageCode, task=None) -> str:
+     
+     return f"{os.path.splitext(file_path)[0]}{subgen_part}{model_part}.{lang_part}.srt"
+     
++def _pick_audio_track(audio_tracks: list, language) -> "dict | None":
++    """The track matching `language`, else the first non-commentary track, else the first track."""
++    if not audio_tracks:
++        return None
++    audio_track = None
++    if language is not None:
++        audio_track = get_audio_track_by_language(audio_tracks, language)
++    if audio_track is None:
++        audio_track = next((t for t in audio_tracks if not t.get('commentary')), audio_tracks[0])
++    return audio_track
++
+ def handle_multiple_audio_tracks(file_path: str, language: LanguageCode | None = None, audio_tracks=None) -> bytes | None:
+     """
+     Handles the possibility of a media file having multiple audio tracks.
+@@ -3674,11 +3904,7 @@ def handle_multiple_audio_tracks(file_path: str, language: LanguageCode | None =
+             + "\n".join([f"  - {track['index']}: {track['codec']} {track['language']} {('default' if track['default'] else '')}" for track in audio_tracks])
+         )
+ 
+-        audio_track = None
+-        if language is not None:
+-            audio_track = get_audio_track_by_language(audio_tracks, language)
+-        if audio_track is None:
+-            audio_track = next((t for t in audio_tracks if not t.get('commentary')), audio_tracks[0])
++        audio_track = _pick_audio_track(audio_tracks, language)
+         lang = audio_track['language']
+         logging.info(f"Using audio track {audio_track['index']} ({lang.to_name() if hasattr(lang, 'to_name') else lang}, "
+                      f"{audio_track.get('codec', '?')}) of {len(audio_tracks)} for {os.path.basename(file_path)}")
+diff --git a/tests/subarr_port/test_gap_recovery.py b/tests/subarr_port/test_gap_recovery.py
+new file mode 100644
+index 0000000..ad5613a
+--- /dev/null
++++ b/tests/subarr_port/test_gap_recovery.py
+@@ -0,0 +1,319 @@
++import os, sys
++sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
++import subgen
++
++import types
++
++import pytest
++
++
++def W(t0, t1, text="x"):
++    return {"word": text, "start": t0, "end": t1}
++
++
++def S(start, end, text, p=0.9, ns=0.1, cr=1.5):
++    toks = text.split()
++    words = []
++    if toks:
++        step = (end - start) / len(toks)
++        for i, t in enumerate(toks):
++            words.append(types.SimpleNamespace(
++                word=t, start=start + i * step, end=start + (i + 1) * step, probability=p))
++    return types.SimpleNamespace(
++        start=start, end=end, text=text, avg_logprob=-0.3,
++        no_speech_prob=ns, compression_ratio=cr, words=words)
++
++
++def _seg(start, end, spans, text):
++    return types.SimpleNamespace(
++        start=start, end=end, text=text, avg_logprob=-0.3,
++        no_speech_prob=0.1, compression_ratio=1.5,
++        words=[types.SimpleNamespace(word=w, start=s, end=e, probability=0.9)
++               for w, s, e in spans])
++
++
++@pytest.fixture(autouse=True)
++def _pinned_tunables(monkeypatch):
++    for name, value in {
++        "GAP_PAD_SECS": 2.0, "GAP_SHIFT_SECS": 15.0, "GAP_MATCH_TOL_SECS": 1.5,
++        "GAP_MATCH_MIN_SIM": 0.8, "GAP_MIN_WORD_P": 0.6, "GAP_MAX_NO_SPEECH": 0.6,
++        "GAP_RUN_MIN": 4, "GAP_RUN_MAX_WORDS": 6,
++    }.items():
++        monkeypatch.setattr(subgen, name, value)
++
++
++class FakeModel:
++    def __init__(self, per_call_segments):
++        self._per_call = list(per_call_segments)
++        self.calls = []
++
++    def transcribe(self, audio, **kw):
++        self.calls.append((len(audio), kw))
++        i = len(self.calls) - 1
++        segs = self._per_call[i] if i < len(self._per_call) else []
++        return (iter(segs), types.SimpleNamespace())
++
++
++def _audio(seconds):
++    return [0.0] * (seconds * 100)
++
++
++@pytest.fixture(autouse=True)
++def _gap_defaults(monkeypatch):
++    monkeypatch.setattr(subgen, "GAP_MIN_SECS", 45.0)
++    monkeypatch.setattr(subgen, "GAP_PAD_SECS", 2.0)
++    monkeypatch.setattr(subgen, "GAP_SHIFT_SECS", 15.0)
++    monkeypatch.setattr(subgen, "GAP_MATCH_TOL_SECS", 1.5)
++    monkeypatch.setattr(subgen, "GAP_MATCH_MIN_SIM", 0.8)
++    monkeypatch.setattr(subgen, "GAP_MIN_WORD_P", 0.6)
++    monkeypatch.setattr(subgen, "GAP_MAX_NO_SPEECH", 0.6)
++    monkeypatch.setattr(subgen, "GAP_MIX_SIDE_WEIGHT", 0.3)
++    monkeypatch.setattr(subgen, "GAP_RUN_MIN", 4)
++    monkeypatch.setattr(subgen, "GAP_RUN_MAX_WORDS", 6)
++
++
++def test_find_gaps_no_words_is_empty():
++    assert subgen._find_gaps([], 600, 45) == []
++
++
++def test_find_gaps_interior_leading_trailing():
++    words = [W(50, 51), W(200, 201)]
++    assert subgen._find_gaps(words, 300, 45) == [(0.0, 50), (51, 200), (201, 300)]
++
++
++def test_find_gaps_threshold_inclusive():
++    assert subgen._find_gaps([W(0, 10), W(55, 60)], 100, 45) == [(10, 55)]
++    assert subgen._find_gaps([W(0, 10), W(54.9, 60)], 100, 45) == []
++
++
++def test_find_gaps_last_word_past_duration():
++    words = [W(0, 1), W(299, 301)]
++    assert subgen._find_gaps(words, 300, 45) == [(1, 299)]
++
++
++def test_find_gaps_overlapping_words():
++    words = [W(10, 100), W(20, 30), W(150, 151)]
++    gaps = subgen._find_gaps(words, 300, 45)
++    assert (100, 150) in gaps
++    assert (30, 150) not in gaps
++
++
++def test_find_gaps_below_min_everywhere():
++    words = [W(t, t + 1) for t in range(0, 100, 10)]
++    assert subgen._find_gaps(words, 100, 45) == []
++
++
++def test_dialogue_pan():
++    for channels in (6, 8, 5):
++        assert subgen._dialogue_pan(channels, 0.3) == "pan=mono|c0=FC+0.3*FL+0.3*FR"
++    for channels in (2, 1, 0, 4):
++        assert subgen._dialogue_pan(channels, 0.3) is None
++
++
++def test_seg_mean_p():
++    seg = types.SimpleNamespace(words=[
++        types.SimpleNamespace(probability=0.5), types.SimpleNamespace(probability=0.7)])
++    assert abs(subgen._seg_mean_p(seg) - 0.6) < 1e-9
++    assert subgen._seg_mean_p(types.SimpleNamespace(words=[])) == 0.0
++    assert subgen._seg_mean_p(types.SimpleNamespace(words=None)) == 0.0
++
++
++def test_agree_same_text_overlapping():
++    assert subgen._segments_agree(
++        S(10, 12, "Get the car!"), S(10.4, 12.3, "get the car"), 1.5, 0.8) is True
++
++
++def test_agree_tolerance_at_equality():
++    a = S(10, 12, "hello there")
++    tol = 1.5
++    assert subgen._segments_agree(a, S(a.end + tol, 14, "hello there"), tol, 0.8) is True
++    assert subgen._segments_agree(a, S(a.end + tol + 0.01, 14, "hello there"), tol, 0.8) is False
++
++
++def test_agree_rejects_far_apart():
++    assert subgen._segments_agree(
++        S(10, 12, "hello there"), S(17, 19, "hello there"), 1.5, 0.8) is False
++
++
++def test_agree_rejects_different_text():
++    assert subgen._segments_agree(
++        S(10, 12, "Get the car!"), S(10.4, 12.3, "I'm going to kill you"), 1.5, 0.8) is False
++
++
++def test_agree_rejects_empty_text():
++    assert subgen._segments_agree(S(10, 12, ""), S(10, 12, ""), 1.5, 0.8) is False
++    assert subgen._segments_agree(S(10, 12, "..."), S(10, 12, "..."), 1.5, 0.8) is False
++
++
++def test_agree_similarity_at_threshold():
++    a = S(10, 12, "one two three four five")
++    b = S(10, 12, "one two three four six")
++    assert subgen._segments_agree(a, b, 1.5, 0.8) is True
++    assert subgen._segments_agree(a, b, 1.5, 0.81) is False
++
++
++def test_gates_pass_and_each_failure():
++    assert subgen._passes_gates(S(0, 1, "Hello"), 0.6, 0.6, 2.4) is True
++    assert subgen._passes_gates(S(0, 1, "Hello", p=0.5), 0.6, 0.6, 2.4) is False
++    assert subgen._passes_gates(S(0, 1, "Hello", p=0.6), 0.6, 0.6, 2.4) is True
++    assert subgen._passes_gates(S(0, 1, "Hello", ns=0.7), 0.6, 0.6, 2.4) is False
++    assert subgen._passes_gates(S(0, 1, "Hello", ns=0.6), 0.6, 0.6, 2.4) is True
++    assert subgen._passes_gates(S(0, 1, "Hello", cr=2.5), 0.6, 0.6, 2.4) is False
++    assert subgen._passes_gates(S(0, 1, "Thanks for watching"), 0.6, 0.6, 2.4) is False
++    no_words = S(0, 1, "Hello")
++    no_words.words = []
++    assert subgen._passes_gates(no_words, 0.6, 0.6, 2.4) is False
++
++
++def test_gates_suspect_phrase():
++    text = "you"
++    assert subgen._is_suspect(text) is True
++    assert subgen._passes_gates(S(0, 1, text), 0.6, 0.6, 2.4) is False
++
++
++def test_templated_run_dropped():
++    segs = [S(0, 1, "I'm bad."), S(1, 2, "I'm good."),
++            S(2, 3, "I'm clever."), S(3, 4, "I'm smart.")]
++    kept, dropped = subgen._drop_templated_runs(segs, 4, 6)
++    assert kept == []
++    assert dropped == 4
++
++
++def test_templated_run_of_three_kept():
++    segs = [S(0, 1, "I'm bad."), S(1, 2, "I'm good."), S(2, 3, "I'm clever.")]
++    kept, dropped = subgen._drop_templated_runs(segs, 4, 6)
++    assert kept == segs
++    assert dropped == 0
++
++
++def test_templated_run_broken_by_long_line():
++    segs = [S(0, 1, "I'm bad."), S(1, 2, "I'm good."),
++            S(2, 3, "one two three four five six seven"),
++            S(3, 4, "I'm clever."), S(4, 5, "I'm smart.")]
++    kept, dropped = subgen._drop_templated_runs(segs, 4, 6)
++    assert kept == segs
++    assert dropped == 0
++
++
++def test_templated_run_needs_shared_first_word():
++    segs = [S(0, 1, "Get out!"), S(1, 2, "Go!"), S(2, 3, "Move it!"), S(3, 4, "Come on!")]
++    kept, dropped = subgen._drop_templated_runs(segs, 4, 6)
++    assert kept == segs
++    assert dropped == 0
++
++
++def test_recover_keeps_only_agreed_lines():
++    audio = _audio(200)
++    model = FakeModel([
++        [S(22, 24, "Contact on the left"), S(42, 44, "You're going to die here")],
++        [S(7, 9, "Contact on the left")],
++    ])
++    words, stats = subgen._recover_gaps(model, audio, [(100, 160)], {}, "en", sr=100)
++    assert [w["word"] for w in words] == ["Contact", "on", "the", "left"]
++    assert stats["recovered"] == 1
++    assert stats["dropped_agreement"] == 1
++    assert stats["gaps"] == 1
++
++
++def test_recover_shifts_into_first_pass_timeline():
++    audio = _audio(200)
++    model = FakeModel([
++        [S(22, 24, "Contact on the left"), S(42, 44, "You're going to die here")],
++        [S(7, 9, "Contact on the left")],
++    ])
++    words, _ = subgen._recover_gaps(model, audio, [(100, 160)], {}, "en", sr=100)
++    assert abs(words[0]["start"] - 120.0) <= 1e-6
++
++
++def test_recover_slices_audio():
++    audio = _audio(200)
++    model = FakeModel([[], []])
++    subgen._recover_gaps(model, audio, [(100, 160)], {}, "en", sr=100)
++    assert tuple(length for length, _ in model.calls) == ((162 - 98) * 100, (162 - 113) * 100)
++
++
++def test_recover_drops_words_in_padding():
++    audio = _audio(200)
++    seg1 = _seg(1, 5, [("a", 1.0, 2.0), ("bb", 2.5, 3.5), ("ccc", 4.0, 5.0)], "a bb ccc")
++    seg2 = _seg(-14, -10, [("a", -14.0, -13.0), ("bb", -12.5, -11.5), ("ccc", -11.0, -10.0)],
++                "a bb ccc")
++    model = FakeModel([[seg1], [seg2]])
++    words, stats = subgen._recover_gaps(model, audio, [(100, 160)], {}, "en", sr=100)
++    assert [w["word"] for w in words] == ["bb", "ccc"]
++    assert stats["recovered"] == 1
++
++
++def test_recover_forces_vad_off_and_language():
++    audio = _audio(200)
++    fw_call = {"vad_filter": True, "language": "en", "task": "translate", "beam_size": 5}
++    snapshot = dict(fw_call)
++    model = FakeModel([[], []])
++    subgen._recover_gaps(model, audio, [(100, 160)], fw_call, "fr", sr=100)
++    assert len(model.calls) == 2
++    for _, kw in model.calls:
++        assert kw["vad_filter"] is False
++        assert kw["language"] == "fr"
++        assert kw["task"] == "translate"
++        assert kw["beam_size"] == 5
++    assert fw_call == snapshot
++
++
++def test_recover_gates_counted():
++    audio = _audio(200)
++    model = FakeModel([
++        [S(22, 24, "Hello there", p=0.3)],
++        [S(7, 9, "Hello there", p=0.3)],
++    ])
++    words, stats = subgen._recover_gaps(model, audio, [(100, 160)], {}, "en", sr=100)
++    assert stats["dropped_gates"] == 1
++    assert stats["recovered"] == 0
++    assert words == []
++
++
++def test_recover_runs_counted():
++    audio = _audio(200)
++    listen1 = [S(20, 21, "I'm bad."), S(21, 22, "I'm good."),
++               S(22, 23, "I'm clever."), S(23, 24, "I'm smart.")]
++    listen2 = [S(5, 6, "I'm bad."), S(6, 7, "I'm good."),
++               S(7, 8, "I'm clever."), S(8, 9, "I'm smart.")]
++    model = FakeModel([listen1, listen2])
++    words, stats = subgen._recover_gaps(model, audio, [(100, 160)], {}, "en", sr=100)
++    assert stats["dropped_runs"] == 4
++    assert stats["recovered"] == 0
++    assert words == []
++
++
++def test_recover_skips_gap_too_short_for_second_listen():
++    audio = _audio(300)
++    short = FakeModel([[], []])
++    _, stats_short = subgen._recover_gaps(short, audio, [(100, 111.9)], {}, "en", sr=100)
++    assert stats_short["skipped_short"] == 1
++    assert short.calls == []
++
++    exact = FakeModel([[], []])
++    _, stats_exact = subgen._recover_gaps(exact, audio, [(100, 112.0)], {}, "en", sr=100)
++    assert stats_exact["skipped_short"] == 0
++    assert len(exact.calls) == 2
++
++
++def test_recover_gap_at_end_clamped():
++    audio = _audio(200)
++    model = FakeModel([[], []])
++    subgen._recover_gaps(model, audio, [(150, 200)], {}, "en", sr=100)
++    assert model.calls[0][0] == (200 - 148) * 100
++
++
++def test_recover_no_gaps_no_calls():
++    audio = _audio(200)
++    model = FakeModel([])
++    words, stats = subgen._recover_gaps(model, audio, [], {}, "en", sr=100)
++    assert words == []
++    assert stats == {"gaps": 0, "recovered": 0, "dropped_agreement": 0,
++                     "dropped_gates": 0, "dropped_runs": 0, "skipped_short": 0}
++    assert model.calls == []
++
++
++def test_merge_words_time_order():
++    first = [W(5, 6, "a"), W(10, 11, "c")]
++    recovered = [W(1, 2, "z"), W(10, 10.5, "b")]
++    assert [w["word"] for w in subgen._merge_words(first, recovered)] == ["z", "a", "c", "b"]
+diff --git a/tests/subarr_port/test_gap_recovery_wiring.py b/tests/subarr_port/test_gap_recovery_wiring.py
+new file mode 100644
+index 0000000..9320b0d
+--- /dev/null
++++ b/tests/subarr_port/test_gap_recovery_wiring.py
+@@ -0,0 +1,535 @@
++import os, sys
++sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
++import subgen
++
++import io
++import logging
++import types
++
++
++from subgen import LanguageCode
++
++
++_ORIGINAL_FFMPEG_ERROR = subgen.ffmpeg.Error
++
++
++def _track(index, lang, commentary=False, channels=6):
++    return {
++        "index": index,
++        "codec": "aac",
++        "channels": channels,
++        "language": LanguageCode.from_string(lang),
++        "title": "" if not commentary else "commentary",
++        "default": False,
++        "forced": False,
++        "original": False,
++        "commentary": commentary,
++    }
++
++
++def _messages(caplog, level):
++    return [r.getMessage() for r in caplog.records if r.levelno == level]
++
++
++class _FakeOutput:
++    def __init__(self, fake, path, target, kw):
++        self.fake = fake
++        self.path = path
++        self.target = target
++        self.kw = kw
++
++    def run(self, **kw):
++        self.fake.calls.append({"path": self.path, "target": self.target, "kw": self.kw, "run_kw": kw})
++        if self.fake.fail:
++            raise self.fake.Error()
++        return (b"wav", b"")
++
++
++class _FakeInput:
++    def __init__(self, fake, path):
++        self.fake = fake
++        self.path = path
++
++    def output(self, target, **kw):
++        return _FakeOutput(self.fake, self.path, target, kw)
++
++
++class _FakeFfmpeg:
++    def __init__(self, error):
++        self.calls = []
++        self.fail = False
++        self.Error = error
++
++    def input(self, path):
++        return _FakeInput(self, path)
++
++
++def _install_ffmpeg(monkeypatch):
++    fake = _FakeFfmpeg(_ORIGINAL_FFMPEG_ERROR)
++    monkeypatch.setattr(subgen, "ffmpeg", fake)
++    return fake
++
++
++class _FakeModel:
++    def __init__(self, language="en"):
++        self.language = language
++        self.calls = []
++
++    def transcribe(self, audio, **kw):
++        self.calls.append((audio, kw))
++        return ([], types.SimpleNamespace(language=self.language, duration=0.0))
++
++
++class _Container:
++    def __init__(self):
++        self.result = None
++        self.error = None
++
++    def set_result(self, r):
++        self.result = r
++
++    def set_error(self, e):
++        self.error = e
++
++
++def _stub(monkeypatch):
++    fake = _FakeModel()
++
++    def split(words, name=""):
++        state.split_received.append((words, name))
++        return list(state.split_result)
++
++    state = types.SimpleNamespace(model=fake, split_received=[], split_result=[],
++                                  extract_result=[])
++    monkeypatch.setattr(subgen, "model", fake)
++    monkeypatch.setattr(subgen, "start_model", lambda: None)
++    monkeypatch.setattr(subgen, "delete_model", lambda: None)
++    monkeypatch.setattr(subgen, "transcribe_backend", "faster-whisper")
++    monkeypatch.setattr(subgen, "_consume_segments_with_progress", lambda gen, info, name: list(gen))
++    monkeypatch.setattr(subgen, "extract_words", lambda segs: list(state.extract_result))
++    monkeypatch.setattr(subgen, "split_segments", split)
++    monkeypatch.setattr(subgen, "handle_multiple_audio_tracks", lambda *a, **k: None)
++    monkeypatch.setattr(subgen, "vad_filter", False)
++    monkeypatch.setattr(subgen, "kwargs", {})
++    monkeypatch.setattr(subgen, "language_specific_kwargs", {})
++    monkeypatch.setattr(subgen, "append", False)
++    return state
++
++
++def _audio(seconds):
++    return [0.0] * int(seconds * 16000)
++
++
++def _forbid(name):
++    def boom(*a, **k):
++        raise AssertionError(f"{name} must not be called")
++    return boom
++
++
++# --- A: _pick_audio_track ----------------------------------------------------
++
++def test_pick_audio_track_language_match():
++    tracks = [_track(1, "en"), _track(2, "fr"), _track(3, "de")]
++    assert subgen._pick_audio_track(tracks, LanguageCode.from_string("fr"))["index"] == 2
++
++
++def test_pick_audio_track_skips_commentary():
++    tracks = [_track(1, "en", commentary=True), _track(2, "en")]
++    assert subgen._pick_audio_track(tracks, None)["index"] == 2
++    all_commentary = [_track(1, "en", commentary=True), _track(2, "en", commentary=True)]
++    assert subgen._pick_audio_track(all_commentary, None) is all_commentary[0]
++
++
++def test_pick_audio_track_empty():
++    assert subgen._pick_audio_track([], LanguageCode.from_string("fr")) is None
++    assert subgen._pick_audio_track(None, None) is None
++
++
++def test_handle_multiple_uses_pick(monkeypatch):
++    tracks = [_track(1, "en"), _track(2, "fr"), _track(3, "de")]
++    extracted = []
++
++    def extract(file_path, track_index):
++        extracted.append(track_index)
++        return b"x"
++
++    monkeypatch.setattr(subgen, "extract_audio_track_to_memory", extract)
++    assert subgen.handle_multiple_audio_tracks("/media/a.mkv", LanguageCode.from_string("fr"),
++                                               audio_tracks=tracks) == b"x"
++    assert extracted == [2]
++
++
++# --- B2: _decode_mixed -------------------------------------------------------
++
++def test_decode_mixed_stereo_never_calls_ffmpeg(monkeypatch):
++    fake = _install_ffmpeg(monkeypatch)
++    assert subgen._decode_mixed("/media/a.mkv", _track(4, "en", channels=2), True, 0.3) is None
++    assert fake.calls == []
++
++
++def test_decode_mixed_filter_chain_multi_track(monkeypatch):
++    fake = _install_ffmpeg(monkeypatch)
++    monkeypatch.setattr(subgen, "_track_lead_seconds", lambda path, index: 1.5)
++    monkeypatch.setattr(subgen, "wav_bytes_to_numpy", lambda out: ["samples"])
++    result = subgen._decode_mixed("/media/a.mkv", _track(4, "en", channels=6), True, 0.3)
++    assert result == ["samples"]
++    assert len(fake.calls) == 1
++    call = fake.calls[0]
++    assert call["path"] == "/media/a.mkv"
++    assert call["target"] == "pipe:"
++    assert call["kw"]["af"] == "pan=mono|c0=FC+0.3*FL+0.3*FR,adelay=1500:all=1"
++    assert call["kw"]["map"] == "0:4"
++    assert call["kw"]["ac"] == 1
++    assert call["kw"]["ar"] == 16000
++
++
++def test_decode_mixed_lead_at_threshold(monkeypatch):
++    fake = _install_ffmpeg(monkeypatch)
++    monkeypatch.setattr(subgen, "wav_bytes_to_numpy", lambda out: [])
++    monkeypatch.setattr(subgen, "_track_lead_seconds", lambda path, index: 0.02)
++    subgen._decode_mixed("/media/a.mkv", _track(4, "en", channels=6), True, 0.3)
++    assert fake.calls[-1]["kw"]["af"] == "pan=mono|c0=FC+0.3*FL+0.3*FR"
++    monkeypatch.setattr(subgen, "_track_lead_seconds", lambda path, index: 0.021)
++    subgen._decode_mixed("/media/a.mkv", _track(4, "en", channels=6), True, 0.3)
++    assert fake.calls[-1]["kw"]["af"] == "pan=mono|c0=FC+0.3*FL+0.3*FR,adelay=21:all=1"
++
++
++def test_decode_mixed_single_track_no_lead_probe(monkeypatch):
++    fake = _install_ffmpeg(monkeypatch)
++    monkeypatch.setattr(subgen, "wav_bytes_to_numpy", lambda out: [])
++    monkeypatch.setattr(subgen, "_track_lead_seconds", _forbid("_track_lead_seconds"))
++    subgen._decode_mixed("/media/a.mkv", _track(4, "en", channels=6), False, 0.3)
++    assert fake.calls[-1]["kw"]["af"] == "pan=mono|c0=FC+0.3*FL+0.3*FR"
++
++
++def test_decode_mixed_ffmpeg_error_returns_none(monkeypatch, caplog):
++    fake = _install_ffmpeg(monkeypatch)
++    fake.fail = True
++    monkeypatch.setattr(subgen, "wav_bytes_to_numpy", lambda out: [])
++    with caplog.at_level(logging.WARNING):
++        assert subgen._decode_mixed("/media/a.mkv", _track(4, "en", channels=6), False, 0.3) is None
++    warnings = [m for m in _messages(caplog, logging.WARNING) if "dialogue mix failed" in m]
++    assert len(warnings) == 1
++
++
++# --- B3: _recovery_audio -----------------------------------------------------
++
++def test_recovery_audio_uses_mix_for_51(monkeypatch):
++    plain = [0.0] * 100
++    mixed = [0.0] * len(plain)
++    seen = []
++
++    def decode(file_path, track, multi_track, side_weight):
++        seen.append((file_path, track, multi_track, side_weight))
++        return mixed
++
++    monkeypatch.setattr(subgen, "_decode_mixed", decode)
++    tracks = [_track(4, "en", channels=6)]
++    assert subgen._recovery_audio("/media/a.mkv", tracks, LanguageCode.from_string("en"), plain) is mixed
++    assert seen == [("/media/a.mkv", tracks[0], False, subgen.GAP_MIX_SIDE_WEIGHT)]
++
++
++def test_recovery_audio_multi_track_passes_true(monkeypatch):
++    plain = [0.0] * 100
++    mixed = [0.0] * len(plain)
++    seen = []
++
++    def decode(file_path, track, multi_track, side_weight):
++        seen.append((track, multi_track))
++        return mixed
++
++    monkeypatch.setattr(subgen, "_decode_mixed", decode)
++    tracks = [_track(4, "en", commentary=True, channels=2), _track(5, "fr", channels=6)]
++    assert subgen._recovery_audio("/media/a.mkv", tracks, None, plain) is mixed
++    assert seen == [(tracks[1], True)]
++
++
++def test_recovery_audio_falls_back_when_mix_fails(monkeypatch):
++    monkeypatch.setattr(subgen, "_decode_mixed", lambda *a, **k: None)
++    plain = [0.0] * 100
++    assert subgen._recovery_audio("/media/a.mkv", [_track(4, "en", channels=6)], None, plain) is plain
++
++
++def test_recovery_audio_length_at_tolerance(monkeypatch, caplog):
++    plain = [0.0] * 40000
++    mixed = plain[:-16000]
++    monkeypatch.setattr(subgen, "_decode_mixed", lambda *a, **k: mixed)
++    tracks = [_track(4, "en", channels=6)]
++    with caplog.at_level(logging.INFO):
++        assert subgen._recovery_audio("/media/a.mkv", tracks, None, plain) is mixed
++        assert not [m for m in _messages(caplog, logging.INFO) if "length differs" in m]
++        caplog.clear()
++        monkeypatch.setattr(subgen, "_decode_mixed", lambda *a, **k: plain[:-16001])
++        assert subgen._recovery_audio("/media/a.mkv", tracks, None, plain) is plain
++    info = [m for m in _messages(caplog, logging.INFO) if "length differs" in m]
++    assert len(info) == 1
++
++
++def test_recovery_audio_stereo_never_decodes(monkeypatch):
++    monkeypatch.setattr(subgen, "_decode_mixed", _forbid("_decode_mixed"))
++    plain = [0.0] * 100
++    assert subgen._recovery_audio("/media/a.mkv", [_track(4, "en", channels=2)], None, plain) is plain
++
++
++def test_recovery_audio_probes_when_tracks_none(monkeypatch):
++    plain = [0.0] * 100
++    probes = []
++
++    def get_tracks(file_path):
++        probes.append(file_path)
++        return [_track(4, "en", channels=6)]
++
++    monkeypatch.setattr(subgen, "get_audio_tracks", get_tracks)
++    monkeypatch.setattr(subgen, "_decode_mixed", lambda *a, **k: plain)
++    assert subgen._recovery_audio("/media/a.mkv", None, None, plain) is plain
++    assert probes == ["/media/a.mkv"]
++
++
++def test_recovery_audio_no_tracks(monkeypatch):
++    monkeypatch.setattr(subgen, "get_audio_tracks", lambda file_path: [])
++    monkeypatch.setattr(subgen, "_decode_mixed", _forbid("_decode_mixed"))
++    plain = [0.0] * 100
++    assert subgen._recovery_audio("/media/a.mkv", None, None, plain) is plain
++
++
++# --- B4: _run_gap_recovery ---------------------------------------------------
++
++_ZERO_STATS = {"gaps": 0, "recovered": 0, "dropped_agreement": 0,
++               "dropped_gates": 0, "dropped_runs": 0, "skipped_short": 0}
++
++
++def test_run_gap_recovery_no_gaps_same_list_no_audio(monkeypatch):
++    words = [{"word": "a", "start": 0.0, "end": 0.5},
++             {"word": "b", "start": 0.5, "end": 1.0}]
++    audio = _audio(1)
++    called = []
++    monkeypatch.setattr(subgen, "_recover_gaps", _forbid("_recover_gaps"))
++    result = subgen._run_gap_recovery("model", words, audio, lambda: called.append(1),
++                                      {}, "en", "a.mkv")
++    assert result is words
++    assert called == []
++
++
++def test_run_gap_recovery_merges_and_logs(monkeypatch, caplog):
++    words = [{"word": "a", "start": 90.0, "end": 91.0}]
++    audio = _audio(100)
++    recovered = [{"word": "r", "start": 100.0, "end": 101.0}]
++    stats = {"gaps": 1, "recovered": 1, "dropped_agreement": 2,
++             "dropped_gates": 3, "dropped_runs": 4, "skipped_short": 0}
++    monkeypatch.setattr(subgen, "_recover_gaps", lambda *a, **k: (recovered, stats))
++    with caplog.at_level(logging.INFO):
++        result = subgen._run_gap_recovery("model", words, audio, lambda: audio,
++                                          {}, "en", "a.mkv")
++    assert [w["start"] for w in result] == [90.0, 100.0]
++    messages = _messages(caplog, logging.INFO)
++    expected = ("Gap recovery for a.mkv: 1 gap(s), 1 cue(s) recovered, "
++                "dropped 2 by agreement, 3 by gates, 4 as runs")
++    assert messages.count(expected) == 1
++
++
++def test_run_gap_recovery_passes_language_and_audio(monkeypatch):
++    words = [{"word": "a", "start": 90.0, "end": 91.0}]
++    audio = _audio(100)
++    fw_call = {"task": "transcribe"}
++    sentinel = object()
++    seen = []
++
++    def recover(*args, **kwargs):
++        seen.append((args, kwargs))
++        return [], dict(_ZERO_STATS)
++
++    monkeypatch.setattr(subgen, "_recover_gaps", recover)
++    subgen._run_gap_recovery("model", words, audio, lambda: sentinel, fw_call, "fr", "a.mkv")
++    assert len(seen) == 1
++    args, kwargs = seen[0]
++    assert args[0] == "model"
++    assert args[1] is sentinel
++    assert args[2] == subgen._find_gaps(words, len(audio) / 16000, subgen.GAP_MIN_SECS)
++    assert args[3] is fw_call
++    assert args[4] == "fr"
++
++
++def test_run_gap_recovery_failure_keeps_first_pass(monkeypatch, caplog):
++    words = [{"word": "a", "start": 90.0, "end": 91.0}]
++    audio = _audio(100)
++
++    def boom(*args, **kwargs):
++        raise RuntimeError("boom")
++
++    monkeypatch.setattr(subgen, "_recover_gaps", boom)
++    with caplog.at_level(logging.WARNING):
++        assert subgen._run_gap_recovery("model", words, audio, lambda: audio,
++                                        {}, "en", "a.mkv") is words
++        caplog.clear()
++        assert subgen._run_gap_recovery("model", words, audio, boom,
++                                        {}, "en", "a.mkv") is words
++    warnings = [m for m in _messages(caplog, logging.WARNING)
++                if "keeping the first pass: boom" in m]
++    assert len(warnings) == 1
++
++
++# --- C: gen_subtitles --------------------------------------------------------
++
++def test_gen_subtitles_off_passes_original_object(monkeypatch):
++    state = _stub(monkeypatch)
++    monkeypatch.setattr(subgen, "GAP_RECOVERY", False)
++    monkeypatch.setattr(subgen, "_first_pass_audio", _forbid("_first_pass_audio"))
++    monkeypatch.setattr(subgen, "_run_gap_recovery", _forbid("_run_gap_recovery"))
++    subgen.gen_subtitles("/media/a.mkv", "transcribe", LanguageCode.from_string("fr"))
++    assert len(state.model.calls) == 1
++    assert state.model.calls[0][0] == "/media/a.mkv"
++
++
++def test_gen_subtitles_on_feeds_decoded_array(monkeypatch):
++    state = _stub(monkeypatch)
++    monkeypatch.setattr(subgen, "GAP_RECOVERY", True)
++    decoded = ["decoded"]
++    monkeypatch.setattr(subgen, "_first_pass_audio", lambda data: decoded)
++    state.extract_result = [{"word": "a", "start": 0.0, "end": 1.0}]
++    recovered = [{"word": "x", "start": 1.0, "end": 2.0}]
++    recorded = types.SimpleNamespace(args=None)
++
++    def run(*args, **kwargs):
++        recorded.args = args
++        return recovered
++
++    monkeypatch.setattr(subgen, "_run_gap_recovery", run)
++    subgen.gen_subtitles("/media/a.mkv", "transcribe", LanguageCode.from_string("fr"))
++    assert state.model.calls[0][0] is decoded
++    assert recorded.args[2] is decoded
++    assert recorded.args[5] == state.model.language
++    assert state.split_received[-1][0] is recovered
++
++
++def test_gen_subtitles_on_recovery_audio_is_lazy_callable(monkeypatch):
++    _stub(monkeypatch)
++    monkeypatch.setattr(subgen, "GAP_RECOVERY", True)
++    decoded = ["decoded"]
++    monkeypatch.setattr(subgen, "_first_pass_audio", lambda data: decoded)
++    recorded = types.SimpleNamespace(args=None)
++
++    def run(*args, **kwargs):
++        recorded.args = args
++        return []
++
++    monkeypatch.setattr(subgen, "_run_gap_recovery", run)
++    recovery_calls = []
++    monkeypatch.setattr(subgen, "_recovery_audio",
++                        lambda *a: recovery_calls.append(a) or "mixed")
++    tracks = [{"index": 4}]
++    force_language = LanguageCode.from_string("fr")
++    subgen.gen_subtitles("/media/a.mkv", "transcribe", force_language, audio_tracks=tracks)
++    get_recovery_audio = recorded.args[3]
++    assert callable(get_recovery_audio)
++    assert get_recovery_audio() == "mixed"
++    assert recovery_calls == [("/media/a.mkv", tracks, force_language, decoded)]
++
++
++def test_gen_subtitles_whispercpp_never_recovers(monkeypatch):
++    _stub(monkeypatch)
++    monkeypatch.setattr(subgen, "GAP_RECOVERY", True)
++    monkeypatch.setattr(subgen, "transcribe_backend", "whispercpp")
++    monkeypatch.setattr(subgen, "_media_file_to_wav", lambda path: b"wav")
++    transcribed = []
++    monkeypatch.setattr(subgen, "_transcribe_whispercpp",
++                        lambda *a: transcribed.append(a) or subgen.TranscriptionResult(
++                            segments=[], language="en"))
++    monkeypatch.setattr(subgen, "_first_pass_audio", _forbid("_first_pass_audio"))
++    monkeypatch.setattr(subgen, "_run_gap_recovery", _forbid("_run_gap_recovery"))
++    subgen.gen_subtitles("/media/a.mkv", "transcribe", LanguageCode.from_string("fr"))
++    assert len(transcribed) == 1
++
++
++# --- D: asr_task_worker ------------------------------------------------------
++
++def _asr_stub(monkeypatch):
++    state = _stub(monkeypatch)
++    monkeypatch.setattr(subgen, "GAP_RECOVERY", True)
++    return state
++
++
++def _task(**extra):
++    task = {"path": "asr-x", "task": "transcribe", "language": None,
++            "audio_content": b"x", "encode": True, "result_container": _Container()}
++    task.update(extra)
++    return task
++
++
++def test_asr_on_encoded_decodes_and_recovers(monkeypatch):
++    state = _asr_stub(monkeypatch)
++    sentinel = ["decoded"]
++    first_calls = []
++    monkeypatch.setattr(subgen, "_first_pass_audio",
++                        lambda data: first_calls.append(data) or sentinel)
++    recorded = types.SimpleNamespace(args=None)
++    monkeypatch.setattr(subgen, "_run_gap_recovery",
++                        lambda *a, **k: setattr(recorded, "args", a) or [])
++    task = _task()
++    subgen.asr_task_worker(task)
++    assert task["result_container"].error is None
++    assert len(first_calls) == 1
++    assert isinstance(first_calls[0], io.BytesIO)
++    assert first_calls[0].getvalue() == b"x"
++    assert state.model.calls[0][0] is sentinel
++    assert recorded.args[2] is sentinel
++
++
++def test_asr_on_audio_path_decodes(monkeypatch):
++    _asr_stub(monkeypatch)
++    first_calls = []
++    monkeypatch.setattr(subgen, "_first_pass_audio",
++                        lambda data: first_calls.append(data) or ["decoded"])
++    monkeypatch.setattr(subgen, "_run_gap_recovery", lambda *a, **k: [])
++    task = _task(audio_path="/tmp/a.wav")
++    subgen.asr_task_worker(task)
++    assert task["result_container"].error is None
++    assert first_calls == ["/tmp/a.wav"]
++
++
++def test_asr_raw_pcm_not_redecoded(monkeypatch):
++    _asr_stub(monkeypatch)
++    monkeypatch.setattr(subgen, "_first_pass_audio", _forbid("_first_pass_audio"))
++    calls = []
++    monkeypatch.setattr(subgen, "_run_gap_recovery", lambda *a, **k: calls.append(a) or [])
++    task = _task(encode=False)
++    subgen.asr_task_worker(task)
++    assert task["result_container"].error is None
++    assert len(calls) == 1
++
++
++def test_asr_off_unchanged(monkeypatch):
++    _asr_stub(monkeypatch)
++    monkeypatch.setattr(subgen, "GAP_RECOVERY", False)
++    monkeypatch.setattr(subgen, "_first_pass_audio", _forbid("_first_pass_audio"))
++    monkeypatch.setattr(subgen, "_run_gap_recovery", _forbid("_run_gap_recovery"))
++    task = _task()
++    subgen.asr_task_worker(task)
++    assert task["result_container"].error is None
++
++
++def test_asr_vanilla_never_recovers(monkeypatch):
++    _asr_stub(monkeypatch)
++    monkeypatch.setattr(subgen, "_first_pass_audio", _forbid("_first_pass_audio"))
++    monkeypatch.setattr(subgen, "_run_gap_recovery", _forbid("_run_gap_recovery"))
++    task = _task(kwargs_base="vanilla")
++    subgen.asr_task_worker(task)
++    assert task["result_container"].error is None
++
++
++def test_asr_recovery_runs_before_offset(monkeypatch):
++    _asr_stub(monkeypatch)
++    monkeypatch.setattr(subgen, "_first_pass_audio", lambda data: ["decoded"])
++    monkeypatch.setattr(subgen, "_run_gap_recovery",
++                        lambda *a, **k: [{"word": "hi", "start": 100.0, "end": 101.0}])
++    monkeypatch.setattr(subgen, "split_segments",
++                        lambda words, name="": [{"start": w["start"], "end": w["end"],
++                                                 "text": w["word"]} for w in words])
++    monkeypatch.setattr(subgen, "path_is_allowed", lambda path: True)
++    monkeypatch.setattr(subgen, "get_audio_start_time", lambda path: 10.0)
++    task = _task(video_file="/media/a.mkv")
++    subgen.asr_task_worker(task)
++    assert task["result_container"].error is None
++    segments = task["result_container"].result.segments
++    assert len(segments) == 1
++    assert segments[0]["start"] == 110.0
++    assert segments[0]["end"] == 111.0
