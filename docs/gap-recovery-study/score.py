@@ -2,7 +2,8 @@
 
   python3 score.py <work dir> <ref arm> <cand arm>
 
-Corpus: reference = the manifest's source_srt cues (UNC path mapped to /mnt/nas/Media) shifted by
+Corpus: reference = the manifest's source_srt cues (the manifest's media prefix rewritten by
+MEDIA_MAP=<from>=<to>, e.g. a UNC share prefix to its local mount) shifted by
 offset_seconds and clipped to the clip. Recall = authored cue time covered by a generated cue;
 outside share = generated cue time that covers no authored cue. Controls and Judd clips: the cues
 the candidate has that the reference arm lacks. Also: per-clip gap/recovered counts from the
@@ -10,6 +11,7 @@ candidate's container log, and byte-identity of the two arms on clips where it r
 """
 
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -79,6 +81,19 @@ def gap_stats(log):
     return stats
 
 
+def local_path(manifest_path):
+    """Manifest path (Windows or UNC) to a local Path, rewriting the MEDIA_MAP prefix if set."""
+    p = manifest_path.replace("\\", "/")
+    mapping = os.environ.get("MEDIA_MAP", "")
+    if mapping:
+        frm, sep, to = mapping.partition("=")
+        if not sep or not frm:
+            sys.exit("MEDIA_MAP must be <from>=<to>")
+        if p.startswith(frm):
+            p = to + p[len(frm) :]
+    return Path(p)
+
+
 def main():
     work, ref, cand = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
     out = work / "out"
@@ -99,14 +114,10 @@ def main():
     identical_fail = []
     for clip in manifest:
         stem = Path(clip["clip_path"].replace("\\", "/")).stem
-        src = Path(
-            clip["source_srt"]
-            .replace("\\", "/")
-            .replace("//10.10.10.2/share/Media", "/mnt/nas/Media")
-        )
+        src = local_path(clip["source_srt"])
         off, dur = clip["offset_seconds"], clip["duration_seconds"]
         if not src.exists():
-            video = Path(clip["source_video"].replace("\\", "/").replace("//10.10.10.2/share/Media", "/mnt/nas/Media"))
+            video = local_path(clip["source_video"])
             alts = sorted(video.parent.glob(glob_escape(video.stem) + ".*srt"))
             if not alts:
                 print(f"  NOREF {stem}: {src.name} gone, no sibling subtitle")
@@ -146,13 +157,21 @@ def main():
             f"  {stem[:48]:48} recall {r_rec:.3f}->{c_rec:.3f}  "
             f"cues {len(riv)}->{len(civ)}  gap={g}  {'same' if same else 'DIFF'}"
         )
+    if not tot["auth"]:
+        sys.exit(
+            "no corpus reference subtitle found: set MEDIA_MAP=<manifest prefix>=<local mount>"
+        )
     print(
         f"\nCORPUS recall {tot['ref_cov'] / tot['auth']:.4f} -> {tot['cand_cov'] / tot['auth']:.4f}"
     )
     print(
         f"CORPUS outside share {100 * tot['ref_out'] / tot['ref_gen']:.2f}% -> {100 * tot['cand_out'] / tot['cand_gen']:.2f}%"
     )
-    warn = (out / f"{cand}.container.log").read_text(errors="replace").count("Gap recovery failed")
+    warn = (
+        (out / f"{cand}.container.log")
+        .read_text(errors="replace")
+        .count("Gap recovery failed")
+    )
     print(f"recovery failures logged: {warn}")
     print(f"no-gap clips not byte-identical: {identical_fail or 'none'}")
     print(
