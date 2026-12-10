@@ -82,9 +82,10 @@ shifted by their slice's start; any recovered word whose midpoint falls outside 
 the 2 s padding) is dropped, so a recovered word can never overlap a first-pass word and the merge is
 a plain time-ordered insert. (Edmund's call.)
 
-Cancellation: recovery checks the job's existing cancel signal (`[PATCH]` queue-cancel family)
-before each listen and stops cleanly; its time counts toward the job like the first pass.
-(Edmund's call.)
+Cancellation: a job a worker has taken cannot be cancelled in this stack (`/queue/cancel` answers
+"already processing"), so recovery adds no cancel check; its time counts toward the job like the
+first pass. (Amended during planning: the original call assumed a running-job cancel that does not
+exist.)
 
 ### Switch
 
@@ -106,8 +107,14 @@ timestamps, not cues.
 - Fewer channels: the same plain mono downmix the first pass used.
 - `/asr` receives audio Bazarr already decoded (usually mono), so it gets the plain path; recovery
   still runs there, only the mix does not.
-- Only gap audio is decoded again (ffmpeg `-ss`/`-t` per gap, padded 2 s each side), never the whole
-  file a second time.
+- AMENDED during planning (timeline safety): with `GAP_RECOVERY` on, the first pass receives the
+  audio as a 16 kHz float array decoded with faster-whisper's own `decode_audio` (exactly what
+  `model.transcribe` does internally with a path or BytesIO, so first-pass output is unchanged), and
+  recovery SLICES that array per gap (padded 2 s each side). Recovered timing is therefore in the
+  first pass's timeline by construction. A 5+ channel track gets ONE extra full-track ffmpeg decode
+  with the dialogue pan, mirroring the first pass's track lead handling; if its length differs from
+  the plain array by more than 1 s, recovery uses the plain array and logs why. Whisper runs only on
+  gap slices.
 - File jobs decode the SAME track the first pass used (`-map 0:<index>`; a single-track file uses its
   only audio stream), so the track choice in `handle_multiple_audio_tracks` must be exposed to
   recovery (how is the builder's). The channel count comes from the existing `get_audio_tracks`
@@ -137,7 +144,8 @@ language re-detection on noise), all other first-pass kwargs unchanged:
    `compression_ratio_threshold` as resolved in the job's own kwargs; not a
    credit pattern (`_is_credit`); not a suspect phrase (`_is_suspect`).
 3. **Run filter**: inside one gap, a run of 4 or more consecutive kept segments of 6 words or fewer
-   that share an opening word pair ("I'm bad / I'm good / I'm clever") is dropped whole.
+   that share their first normalised word ("I'm bad / I'm good / I'm clever") is dropped whole.
+   (Amended during planning: the opening PAIR differs in that very example.)
 
 All numeric values above are starting points; the measurement sets them, and the rule for setting
 them is the anti-goal: the strictest values that keep the negative controls at zero.
