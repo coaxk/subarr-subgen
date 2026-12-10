@@ -13,15 +13,17 @@ confidence gates and the templated-run filter. Tracks with 5+ channels are
 re-listened on a dialogue-weighted mix. A recovery error keeps the first
 pass. faster-whisper backend only; the vanilla kwargs base never recovers.
 ---
- subgen.py                                     | 236 +++++++-
+ subgen.py                                     | 244 +++++++-
  tests/subarr_port/test_gap_recovery.py        | 319 +++++++++++
+ tests/subarr_port/test_gap_recovery_merge.py  | 134 +++++
  tests/subarr_port/test_gap_recovery_wiring.py | 535 ++++++++++++++++++
- 3 files changed, 1085 insertions(+), 5 deletions(-)
+ 4 files changed, 1227 insertions(+), 5 deletions(-)
  create mode 100644 tests/subarr_port/test_gap_recovery.py
+ create mode 100644 tests/subarr_port/test_gap_recovery_merge.py
  create mode 100644 tests/subarr_port/test_gap_recovery_wiring.py
 
 diff --git a/subgen.py b/subgen.py
-index 83c2d98..a677efb 100644
+index 83c2d98..d214497 100644
 --- a/subgen.py
 +++ b/subgen.py
 @@ -50,6 +50,7 @@ import asyncio
@@ -40,7 +42,7 @@ index 83c2d98..a677efb 100644
  import wave
  import xml.etree.ElementTree as ET
  import zlib
-@@ -1249,6 +1251,212 @@ def _drop_unsupported_cues(segments: list, speech: list) -> tuple:
+@@ -1249,6 +1251,220 @@ def _drop_unsupported_cues(segments: list, speech: list) -> tuple:
      return kept, len(segments) - len(kept)
  
  
@@ -193,8 +195,16 @@ index 83c2d98..a677efb 100644
 +
 +
 +def _merge_words(first: list, recovered: list) -> list:
-+    """Merge first-pass and recovered words in time order; first-pass words win ties."""
-+    return sorted(first + recovered, key=lambda w: w["start"])
++    """Merge first-pass and recovered words in time order; first-pass words win ties, and a recovered word that repeats a first-pass word starting within GAP_MATCH_TOL_SECS is dropped."""
++    tol = GAP_MATCH_TOL_SECS
++    first_norms = [(_norm_word(w["word"]), w["start"]) for w in first]
++    kept = []
++    for w in recovered:
++        norm = _norm_word(w["word"])
++        if not norm or not any(norm == fn and abs(w["start"] - fs) <= tol
++                               for fn, fs in first_norms):
++            kept.append(w)
++    return sorted(first + kept, key=lambda w: w["start"])
 +
 +
 +def _first_pass_audio(data):
@@ -253,7 +263,7 @@ index 83c2d98..a677efb 100644
  def _quality_report(segments: list, duration: float, removed: dict, display_name: str = "") -> dict:
      """Summarize a finished job and log a warning when the result looks wrong."""
      words = sum(len(s["text"].split()) for s in segments)
-@@ -2216,9 +2424,15 @@ def asr_task_worker(task_data: dict) -> None:
+@@ -2216,9 +2432,15 @@ def asr_task_worker(task_data: dict) -> None:
              else:
                  audio = np.frombuffer(file_content, np.int16).flatten().astype(np.float32) / 32768.0
  
@@ -269,7 +279,7 @@ index 83c2d98..a677efb 100644
              result = TranscriptionResult(
                  segments=split_segments(words, display_name),
                  language=info.language,
-@@ -3552,9 +3766,14 @@ def gen_subtitles(file_path: str, transcription_type: str, force_language: Langu
+@@ -3552,9 +3774,14 @@ def gen_subtitles(file_path: str, transcription_type: str, force_language: Langu
                  "condition_on_previous_text": False,
              }, force_language.to_iso_639_1(), kwargs_override)
  
@@ -284,7 +294,7 @@ index 83c2d98..a677efb 100644
              result = TranscriptionResult(
                  segments=split_segments(words, display_name),
                  language=info.language,
-@@ -3647,6 +3866,17 @@ def name_subtitle(file_path: str, language: LanguageCode, task=None) -> str:
+@@ -3647,6 +3874,17 @@ def name_subtitle(file_path: str, language: LanguageCode, task=None) -> str:
      
      return f"{os.path.splitext(file_path)[0]}{subgen_part}{model_part}.{lang_part}.srt"
      
@@ -302,7 +312,7 @@ index 83c2d98..a677efb 100644
  def handle_multiple_audio_tracks(file_path: str, language: LanguageCode | None = None, audio_tracks=None) -> bytes | None:
      """
      Handles the possibility of a media file having multiple audio tracks.
-@@ -3674,11 +3904,7 @@ def handle_multiple_audio_tracks(file_path: str, language: LanguageCode | None =
+@@ -3674,11 +3912,7 @@ def handle_multiple_audio_tracks(file_path: str, language: LanguageCode | None =
              + "\n".join([f"  - {track['index']}: {track['codec']} {track['language']} {('default' if track['default'] else '')}" for track in audio_tracks])
          )
  
@@ -640,6 +650,146 @@ index 0000000..ad5613a
 +    first = [W(5, 6, "a"), W(10, 11, "c")]
 +    recovered = [W(1, 2, "z"), W(10, 10.5, "b")]
 +    assert [w["word"] for w in subgen._merge_words(first, recovered)] == ["z", "a", "c", "b"]
+diff --git a/tests/subarr_port/test_gap_recovery_merge.py b/tests/subarr_port/test_gap_recovery_merge.py
+new file mode 100644
+index 0000000..acfc03e
+--- /dev/null
++++ b/tests/subarr_port/test_gap_recovery_merge.py
+@@ -0,0 +1,134 @@
++# Cases covered by this file:
++# 1. Measured case: first [A 202.44-202.60, moment 202.60-203.00], recovered
++#    [It 200.00-200.30, A 202.04-202.30] -> ["It", "A", "moment"], kept A is the
++#    first-pass one (start 202.44).
++# 2. Same text, start difference 2.0 s (> 1.5): kept (both appear).
++# 3. Different text within 0.2 s: kept.
++# 4. Case and punctuation differ (first "Go,", recovered "go" within 0.5 s): dropped.
++# 5. Both normalise to empty (first "-", recovered "-" within 0.1 s): recovered kept.
++# 6. Boundary: start difference exactly 1.5: dropped; 1.5001: kept.
++# 7. Recovered word after the first-pass word (start later by 1.0 s, same text): dropped.
++# 8. Two recovered copies of the same word, one 0.5 s from the first-pass word and
++#    one 3.0 s away: only the near one is dropped.
++# 9. Empty recovered list: first-pass words in start order. Empty first-pass list:
++#    recovered words in start order, none dropped.
++# 10. Inputs not modified.
++# 11. The tunable is read at call time: patched to 0.1, a same-text pair 0.5 s
++#     apart is kept.
++# 12. Ties: first-pass and recovered words with different text and the same start
++#     keep first-pass-first order.
++
++import os, sys
++sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
++import subgen
++
++import copy
++
++import pytest
++
++
++def W(t0, t1, text="x"):
++    return {"word": text, "start": t0, "end": t1}
++
++
++@pytest.fixture(autouse=True)
++def _pinned_gap_match_tol(monkeypatch):
++    monkeypatch.setattr(subgen, "GAP_MATCH_TOL_SECS", 1.5)
++
++
++def test_measured_repeated_word_dropped():
++    first = [W(202.44, 202.60, "A"), W(202.60, 203.00, "moment")]
++    recovered = [W(200.00, 200.30, "It"), W(202.04, 202.30, "A")]
++    result = subgen._merge_words(first, recovered)
++    assert [w["word"] for w in result] == ["It", "A", "moment"]
++    assert result[1]["start"] == 202.44
++
++
++def test_same_text_two_seconds_apart_kept():
++    first = [W(10.0, 10.2, "hello")]
++    recovered = [W(12.0, 12.2, "hello")]
++    result = subgen._merge_words(first, recovered)
++    assert [w["word"] for w in result] == ["hello", "hello"]
++    assert [w["start"] for w in result] == [10.0, 12.0]
++
++
++def test_different_text_within_point_two_kept():
++    first = [W(10.0, 10.5, "hello")]
++    recovered = [W(10.2, 10.4, "world")]
++    result = subgen._merge_words(first, recovered)
++    assert [w["word"] for w in result] == ["hello", "world"]
++
++
++def test_case_and_punctuation_repeat_dropped():
++    first = [W(10.0, 10.2, "Go,")]
++    recovered = [W(10.5, 10.7, "go")]
++    result = subgen._merge_words(first, recovered)
++    assert [w["word"] for w in result] == ["Go,"]
++
++
++def test_both_empty_norm_recovered_kept():
++    first = [W(10.0, 10.2, "-")]
++    recovered = [W(10.1, 10.3, "-")]
++    result = subgen._merge_words(first, recovered)
++    assert [w["word"] for w in result] == ["-", "-"]
++    assert [w["start"] for w in result] == [10.0, 10.1]
++
++
++def test_boundary_at_tolerance():
++    first = [W(10.0, 10.2, "hello")]
++    at = subgen._merge_words(first, [W(11.5, 11.7, "hello")])
++    assert [w["word"] for w in at] == ["hello"]
++    beyond = subgen._merge_words(first, [W(11.5001, 11.7, "hello")])
++    assert [w["word"] for w in beyond] == ["hello", "hello"]
++
++
++def test_recovered_after_first_pass_dropped():
++    first = [W(10.0, 10.2, "yes")]
++    recovered = [W(11.0, 11.2, "yes")]
++    result = subgen._merge_words(first, recovered)
++    assert [w["word"] for w in result] == ["yes"]
++    assert result[0]["start"] == 10.0
++
++
++def test_only_near_recovered_copy_dropped():
++    first = [W(100.0, 100.2, "word")]
++    recovered = [W(100.5, 100.7, "word"), W(103.0, 103.2, "word")]
++    result = subgen._merge_words(first, recovered)
++    assert [w["start"] for w in result] == [100.0, 103.0]
++
++
++def test_empty_recovered_returns_first_in_order():
++    first = [W(5.0, 5.2, "b"), W(1.0, 1.2, "a")]
++    result = subgen._merge_words(first, [])
++    assert [w["word"] for w in result] == ["a", "b"]
++
++
++def test_empty_first_returns_recovered_in_order():
++    recovered = [W(2.0, 2.2, "c"), W(0.0, 0.2, "d")]
++    result = subgen._merge_words([], recovered)
++    assert [w["word"] for w in result] == ["d", "c"]
++
++
++def test_inputs_not_modified():
++    first = [W(10.0, 10.2, "hello"), W(20.0, 20.2, "there")]
++    recovered = [W(10.5, 10.7, "hello"), W(30.0, 30.2, "friend")]
++    first_copy = copy.deepcopy(first)
++    recovered_copy = copy.deepcopy(recovered)
++    subgen._merge_words(first, recovered)
++    assert first == first_copy
++    assert recovered == recovered_copy
++
++
++def test_tolerance_read_at_call_time(monkeypatch):
++    first = [W(10.0, 10.2, "hello")]
++    recovered = [W(10.5, 10.7, "hello")]
++    monkeypatch.setattr(subgen, "GAP_MATCH_TOL_SECS", 0.1)
++    result = subgen._merge_words(first, recovered)
++    assert [w["word"] for w in result] == ["hello", "hello"]
++
++
++def test_tie_keeps_first_pass_first():
++    first = [W(10.0, 10.5, "one")]
++    recovered = [W(10.0, 10.4, "two")]
++    result = subgen._merge_words(first, recovered)
++    assert [w["word"] for w in result] == ["one", "two"]
 diff --git a/tests/subarr_port/test_gap_recovery_wiring.py b/tests/subarr_port/test_gap_recovery_wiring.py
 new file mode 100644
 index 0000000..9320b0d
