@@ -46,6 +46,25 @@ seconds. Cut with `ffmpeg -ss <start> -i <src> -t 240 -c copy` (the Phase 2 corp
 | C5 | A Conspiracy of Faith (2016) | 5964-6204 | 5989-6169 | 2.0, dan | opensubtitlescom |
 | C6 | Frog S01E15 | 2308-2548 | 2333-2517 | 2.0, untagged | opensubtitlescom |
 
+### Addendum 2026-12-10 15:10, after the v50 arm, before any recovery output on these clips
+
+C2 is UNSUITABLE (reported, not swapped): in the v50 arm the VAD removed all 4:07 of it (`VAD
+filter removed 04:07.232 of audio`, no subtitle written) although the track is not silent (mean
+-33.7 dB), so the first pass has no word and recovery never listens. That left no 5.1 control, which
+the spec requires. Three 5.1 controls are added from a wider scan (authored no-cue stretches of
+100-200 s, same provider filter, first audio track 6 channels); they run as a separate batch in both
+arms with the same images and settings. Cut with `-map 0:v:0 -map 0:a:0`.
+
+| id | source | window | stretch | audio | evidence |
+|---|---|---|---|---|---|
+| C7 | Angel of Death (2020) S02E07 | 116-356 | 141-283 | 5.1, pol | gestdown |
+| C8 | State of Happiness S03E02 | 1724-1964 | 1749-1862 | 5.1, nor | opensubtitlescom |
+| C9 | El Centro S01E02 | 1456-1696 | 1481-1593 | 5.1, spa | opensubtitlescom |
+
+Also excluded from the corpus in file-job mode, both arms: `sparse_00` (the `.avi` clip's AC-3
+audio does not decode from the cut file, duration 0; Phase 2 used a pre-extracted wav through
+`/asr`).
+
 ## Positives besides the Phase 2 corpus (Judd's clips)
 
 | id | source | window | what Judd saw in Plex |
