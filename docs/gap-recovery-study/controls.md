@@ -11,6 +11,15 @@ the no-dialogue stretch). A failure tightens the `GAP_*` tunables, never widens 
 on a control is treated as invented unless Judd hears real speech at that timestamp in Plex; even
 then the control is reported as unsuitable, not counted as a pass.
 
+### Decision 2026-12-10 (Judd, after run 1)
+
+The rule is scoped to the no-dialogue STRETCH: a control fails on any recovered cue inside its
+authored no-cue stretch. A recovered cue outside the stretch that matches an authored line is a
+correct recovery, not a control failure (run 1: C1, C3, C6, C7). Reason: the anti-goal is invented
+lines; the unscoped wording also failed real dialogue the first pass missed where speech resumes.
+C8's cue inside the stretch ("I don't know where you're going", ~29:40) is a SONG LYRIC (Judd,
+Plex): real sung words, not invented, so C8 is reported unsuitable per the rule above.
+
 ## Why each clip has dialogue on both sides
 
 With no first-pass word at all, recovery makes no transcribe call by design (Review Focus 3), so a

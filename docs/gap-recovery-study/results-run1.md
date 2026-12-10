@@ -57,3 +57,10 @@ overlaps a first-pass word at the gap boundary.
 1. Is a real authored line recovered at the edge of a control a failure? The pre-registered rule
    says yes; its intent (the anti-goal) is invented lines.
 2. C8 at State of Happiness S03E02 ~29:38-29:45: speech, a song lyric, or nothing?
+
+## Verdict after Judd's decisions (2026-12-10)
+
+Rule scoped to the stretch (controls.md, Decision): C1, C3, C4, C5, C6, C7 have zero cues inside
+their stretch; C8's cue is a song lyric (unsuitable control); C2, C9 unsuitable. Six valid controls,
+one of them 5.1 (C7). With recall up, outside share +0.09 pt and no-gap clips byte-identical, the
+DEFAULT tunables pass. Outstanding before release: the gap-edge duplicate-word defect (C7).
