@@ -4,19 +4,29 @@ Date: Sun, 13 Dec 2026 00:16:53 +1100
 Subject: [PATCH 20/20] 0072: POST /config accepts the model names
  faster-whisper knows; /queue lists them
 
+Moves the patch rev to v5.1.
 ---
- subgen.py                                     |  26 ++-
+ subgen.py                                     |  28 ++-
  .../fixtures/queue_contract_r22.json          |   5 +-
- tests/subarr_port/test_queue_contract.py      |   2 +-
+ tests/subarr_port/test_queue_contract.py      |   4 +-
  tests/subarr_port/test_runtime_config.py      |   2 +-
  tests/subarr_port/test_runtime_models.py      | 200 ++++++++++++++++++
- 5 files changed, 228 insertions(+), 7 deletions(-)
+ 5 files changed, 230 insertions(+), 9 deletions(-)
  create mode 100644 tests/subarr_port/test_runtime_models.py
 
 diff --git a/subgen.py b/subgen.py
-index 83c2d98..df6ff45 100644
+index 83c2d98..901fc0f 100644
 --- a/subgen.py
 +++ b/subgen.py
+@@ -1,7 +1,7 @@
+ subgen_version = '2026.12.4'
+ # [PATCH 0007] subarr-subgen patch-stack revision, surfaced on GET /queue so subarr
+ # can tell this build from vanilla McCloudS/subgen and from older patch stacks.
+-subarr_subgen_patch_rev = 'v5.0'
++subarr_subgen_patch_rev = 'v5.1'
+ 
+ """
+ ENVIRONMENT VARIABLES DOCUMENTATION
 @@ -1395,11 +1395,29 @@ def status():
  # [PATCH 0022] POST /config -- change the Whisper model or compute type without a restart.
  # It always ends on a working model: when the new one does not load, the old values are put
@@ -89,7 +99,7 @@ index b2fe2dc..b513f2b 100644
    "config_switch": {
      "state": "str",
 diff --git a/tests/subarr_port/test_queue_contract.py b/tests/subarr_port/test_queue_contract.py
-index e0ddb9a..76068da 100644
+index e0ddb9a..3131487 100644
 --- a/tests/subarr_port/test_queue_contract.py
 +++ b/tests/subarr_port/test_queue_contract.py
 @@ -29,7 +29,7 @@ LANDED_TOP_LEVEL = [
@@ -101,6 +111,15 @@ index e0ddb9a..76068da 100644
  
  
  def _json_type(value):
+@@ -88,7 +88,7 @@ def _run_child(extra_env, remove=()):
+ 
+ 
+ def test_t01_header():
+-    assert subgen.subarr_subgen_patch_rev == 'v5.0'
++    assert subgen.subarr_subgen_patch_rev == 'v5.1'
+     with open(os.path.join(BASE_DIR, "subgen.py"), encoding="utf-8") as f:
+         first_line = f.readline()
+     assert first_line.startswith("subgen_version = ")
 diff --git a/tests/subarr_port/test_runtime_config.py b/tests/subarr_port/test_runtime_config.py
 index ec17cf0..5bb9439 100644
 --- a/tests/subarr_port/test_runtime_config.py
