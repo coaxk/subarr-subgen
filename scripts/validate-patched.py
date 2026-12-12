@@ -274,6 +274,10 @@ TEXT_CHECKS = [
         "\"runtime_models\": list(_runtime_models()) if transcribe_backend != 'whispercpp' else [],",
         "patch 0072 (#691 /queue runtime_models)",
     ),
+    ("def _recover_gaps(", "patch 0073 (gap recovery orchestrator)"),
+    ("GAP_RECOVERY = convert_to_bool(os.getenv('GAP_RECOVERY', False))", "patch 0073 (gap recovery switch, default off)"),
+    ("words = _run_gap_recovery(model, words, data,", "patch 0073 (gen_subtitles runs gap recovery)"),
+    ("words = _run_gap_recovery(model, words, audio, lambda: audio,", "patch 0073 (asr worker runs gap recovery)"),
 ]
 
 ABSENT_CHECKS = [
