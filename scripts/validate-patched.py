@@ -269,10 +269,16 @@ TEXT_CHECKS = [
         "    with model_cleanup_lock:\n        pass\n",
         "patch 0071 (start_model waits for a cleanup that is unloading)",
     ),
+    ("def _runtime_models() -> tuple:", "patch 0072 (#691 runtime model names)"),
+    (
+        "\"runtime_models\": list(_runtime_models()) if transcribe_backend != 'whispercpp' else [],",
+        "patch 0072 (#691 /queue runtime_models)",
+    ),
 ]
 
 ABSENT_CHECKS = [
     ("stable_whisper", "stable-ts is gone (no stable_whisper anywhere)"),
+    ("_ALLOWED_RUNTIME_MODELS", "patch 0072 replaced the fixed model allowlist"),
 ]
 
 
