@@ -5,8 +5,8 @@ settings, same API.
 
 ## Why
 
-Python 3.10 no longer gets security fixes, and it blocked the fix for a HIGH finding in `filelock`. This image has
-`filelock` 4.7.0 and the current Ubuntu security updates.
+Python 3.10 has reached its upstream end of life, and packages are dropping it: the fix for a HIGH finding in
+`filelock` needs a newer Python. This image has `filelock` 4.7.0 and the current Ubuntu security updates.
 
 ## What you will notice
 
