@@ -23,12 +23,19 @@
 # / RTX 50xx GPUs (#163) — CTranslate2 4.5+ has the Blackwell kernels but the
 # cuBLAS underneath was too old. 12.8 ships sm_120 cuBLAS; the cudnn-runtime
 # flavour also bundles cuBLAS + cuDNN at the matching version (the old -base
-# relied on whatever cuBLAS happened to be present). Kept on ubuntu22.04
-# (python3.10) to minimise the blast radius.
+# relied on whatever cuBLAS happened to be present).
 # [#27] 12.8 -> 12.9 was made for torch's cu129 wheels. The image no longer
 # ships torch (see NO TORCH below); the base stays at 12.9.1 because that is
 # the cuBLAS and cuDNN pair the GPU checks ran on.
-FROM nvidia/cuda:12.9.1-cudnn-runtime-ubuntu22.04
+# [#83] ubuntu22.04 (Python 3.10) -> ubuntu24.04 (Python 3.12), same CUDA 12.9.1:
+# every filelock release that fixes CVE-2026-112940 needs Python 3.11 or newer.
+FROM nvidia/cuda:12.9.1-cudnn-runtime-ubuntu24.04
+
+# [#83] The Python packages live in a venv: Ubuntu 24.04 refuses a plain
+# `pip install` into the system Python. This PATH makes `python3` the venv's in
+# every later RUN, in CMD and in `docker exec`. Until the venv exists it is the
+# system one.
+ENV PATH=/opt/venv/bin:$PATH
 
 # [#63] LAYER ORDER IS A DOWNLOAD-SIZE DECISION. Every layer below a changed
 # instruction is rebuilt and becomes a NEW blob users must pull. Until r10 the
@@ -41,10 +48,17 @@ FROM nvidia/cuda:12.9.1-cudnn-runtime-ubuntu22.04
 
 # Apt packages — installed, NOT upgraded here. The upgrade lives in its own
 # later layer so refreshing security patches never rebuilds the package layers.
-RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
-    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+#
+# [#83] The cache mounts carry an id per Ubuntu release. The default id is the
+# path, so a machine that built the 22.04 image would hand its package state to
+# this build. The base also ships a user `ubuntu` with uid and gid 1000, and
+# entrypoint.sh creates a user only when the uid is free: with PUID=1000
+# PGID=100 files would get group 1000. A base without that user fails the build.
+RUN --mount=type=cache,id=noble-apt-cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=noble-apt-lib,target=/var/lib/apt,sharing=locked \
     apt-get update && apt-get install -y --no-install-recommends \
-        ffmpeg python3 python3-pip curl gosu tzdata
+        ffmpeg python3 python3-venv curl gosu tzdata \
+    && userdel -r ubuntu
 
 # NO TORCH (2026-12-08, upstream 2026.12.4). Upstream dropped stable-ts, the only
 # thing here that needed torch and torchaudio, and its requirements no longer
@@ -74,7 +88,10 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
 # constraints.txt cannot quietly go back to building unpinned.
 COPY requirements.txt constraints.txt /
 RUN --mount=type=cache,target=/root/.cache/pip \
-    python3 -m pip install -U -r /requirements.txt -c /constraints.txt
+    /usr/bin/python3 -m venv /opt/venv \
+    && python3 -m pip install -U -r /requirements.txt -c /constraints.txt \
+    && python3 -m pip check \
+    && python3 -m pip uninstall -y pip
 
 # Refuse to build an image that cannot run subgen, or one that grew torch back.
 # A dependency that starts pulling torch would add about 4 GB without a word;
@@ -94,23 +111,24 @@ assert u.find_spec('stable_whisper') is None, 'stable_whisper is installed'"
 # date passed by every build; the `echo` that REFERENCES it is what makes a new
 # date a cache miss. It looks like dead weight. It is not.
 #
-# pip and everything apt installed with it (setuptools, pkg-resources, wheel,
-# distutils, lib2to3) are purged BY NAME. `--auto-remove` alone is not
+# pip and everything apt can install with it (setuptools, pkg-resources, wheel,
+# distutils, lib2to3, and the venv packages with their bundled wheels) are purged
+# BY NAME; names that are not installed are skipped. `--auto-remove` alone is not
 # enough: apt keeps its auto-installed marks in /var/lib/apt/extended_states,
-# and /var/lib/apt is a cache mount shared between builds, so whether jammy's
-# setuptools 59.6.0 and wheel 0.37.1 left with python3-pip depended on what an
-# earlier build had left in the cache (two local builds of the same Dockerfile
-# on 2026-12-08: one image without them, one with). Nothing shadows the apt
-# setuptools now that torch's pip-installed copy is gone, so it must not ship.
-# The python3 check fails a build that still has any of them.
+# and /var/lib/apt is a cache mount shared between builds, so on 2026-12-08 one
+# of two local builds of the same Dockerfile still had setuptools and wheel.
+# The venv's own pip is uninstalled in the requirements layer. The checks fail a
+# build where the venv or the system Python can still import any of them.
 ARG APT_REFRESH=0
-RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
-    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+RUN --mount=type=cache,id=noble-apt-cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=noble-apt-lib,target=/var/lib/apt,sharing=locked \
     echo "apt-refresh=${APT_REFRESH}" \
     && apt-get update && apt-get upgrade -y \
     && apt-get purge -y --auto-remove python3-pip python3-setuptools python3-wheel python3-pkg-resources python3-distutils python3-lib2to3 \
+        python3-venv python3.12-venv python3-pip-whl python3-setuptools-whl \
     && rm -rf /var/lib/apt/lists/* \
-    && python3 -c "import importlib.util as u; left = [n for n in ('pip', 'setuptools', 'pkg_resources', 'wheel') if u.find_spec(n)]; assert not left, left"
+    && python3 -c "import importlib.util as u; left = [n for n in ('pip', 'setuptools', 'pkg_resources', 'wheel') if u.find_spec(n)]; assert not left, left" \
+    && /usr/bin/python3 -c "import importlib.util as u; left = [n for n in ('pip', 'setuptools', 'pkg_resources', 'wheel') if u.find_spec(n)]; assert not left, left"
 
 WORKDIR /subgen
 

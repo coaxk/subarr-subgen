@@ -145,8 +145,8 @@ TEXT_CHECKS = [
     # The port carries one patch_rev line.
     # Update this needle with it.
     (
-        "subarr_subgen_patch_rev = 'v5.2'",
-        "patch 0074 (patch_rev v5.2)",
+        "subarr_subgen_patch_rev = 'v5.3'",
+        "patch 0075 (patch_rev v5.3)",
     ),
     # --- patch 0054 (#69: direct-task claim) ------------------------------
     # perform_model_cleanup() reads "is the system idle" and then unloads

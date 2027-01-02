@@ -84,7 +84,10 @@ with the published r3.
   3.5 GB; Python and ffmpeg versions; anyone who mounts files into `/usr/local/lib/python3.10` must change the path
   to `/opt/venv/lib/python3.12/site-packages`; go back by pinning `2026.12.4-r3`.
 
-## 5. Tests in `tests/test_dockerfile_layers.py`
+## 5. Tests
+
+T6 extends the purge test in `tests/test_dockerfile_layers.py`. The others are in the new `tests/test_base_image.py`,
+where the order is T1 base, T2 venv, T3 pip, T4 user, T5 cache ids, T6 constraints, T7 exception, T8 CI Python version.
 
 Each is written first and seen red on the current Dockerfile, or on a copy with the named line broken.
 
@@ -99,7 +102,7 @@ Each is written first and seen red on the current Dockerfile, or on a copy with 
 | T7 constraints | `filelock==4.7.0`; no `exceptiongroup` | current file |
 | T8 exception gone | `.trivyignore.yaml` exists, since `security.yml` names it, and holds no `filelock` and no `expired_at` | current file |
 
-All other tests in that file pass **unchanged**. Needing to edit one is a reason to stop and report.
+All other tests in `tests/test_dockerfile_layers.py` pass **unchanged**. Needing to edit one is a reason to stop and report.
 
 ## 6. Image checks and gate
 
