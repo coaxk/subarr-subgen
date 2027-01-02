@@ -50,7 +50,7 @@ with the published r3.
    6.1 release has it). subgen decodes with ffmpeg only when a file has more than one audio track; other files go
    through PyAV. On the one such film in a sample of 200, 17.3% of the words changed against r3, and 2.3 to 5.1%
    from one-step rounding or noise alone. A separate build stage rebuilds the Ubuntu package with the same options
-   and version suffix `+subarr1`; the image installs those packages from a bind mount. The Ubuntu version is pinned
+   and version suffix `+0subarr1`, on a base pinned by digest; the image installs those packages from a bind mount. The Ubuntu version is pinned
    and the security `RUN` fails the build when an update replaces the packages. Cost: about 10 minutes for a build
    without a cache. Drop the stage when the base carries ffmpeg 7.1.1 or newer.
 

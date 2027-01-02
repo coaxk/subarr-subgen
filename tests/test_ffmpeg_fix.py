@@ -21,10 +21,11 @@ STAGING = (
 )
 
 BIND = "--mount=type=bind,from=ffmpeg,source=/debs,target=/debs"
-CHECK = (
-    "&& dpkg-query -W -f='${Version}\\n' ffmpeg libavcodec60 libavformat60"
-    " | grep -c '+subarr' | grep -qx 3"
+NAMES = (
+    "ffmpeg libavcodec60 libavdevice60 libavfilter9 libavformat60"
+    " libavutil58 libpostproc57 libswresample4 libswscale7"
 )
+CHECK = f"&& dpkg-query -W -f='${{Version}}\\n' {NAMES} | grep -c '+0subarr' | grep -qx 9 &&"
 
 
 def _stages(text: str) -> tuple[list[str], list[str]]:
@@ -38,14 +39,38 @@ def _stages(text: str) -> tuple[list[str], list[str]]:
 
 def check_stage(text):
     build, _ = _stages(text)
-    assert build[0] == "FROM ubuntu:24.04 AS ffmpeg", build[0]
-    runs = " ".join(s for s in build if s.startswith("RUN"))
-    assert re.search(r"patch -p1 --fuzz=0 < /ffmpeg-eac3-downmix\.patch", runs), runs
-    assert "+subarr" in runs, "the rebuilt packages need their own version"
-    assert "|| true" not in runs, runs
+    # By digest: a moved tag would rebuild the packages and users would download
+    # the apt and venv layers again (#63).
+    assert re.fullmatch(
+        r"FROM ubuntu:24\.04@sha256:[0-9a-f]{64} AS ffmpeg", build[0]
+    ), build[0]
+    # A per-release or per-day value would rebuild ffmpeg every time.
+    args = [s.split()[1].split("=")[0] for s in build if s.startswith("ARG")]
+    assert args == ["FFMPEG_VERSION", "FFMPEG_JOBS"], args
     assert any(re.match(r"ARG FFMPEG_VERSION=\S+ubuntu\S+$", s) for s in build), (
         "the Ubuntu version is not pinned"
     )
+    assert not any("type=cache" in s for s in build), (
+        "a cache mount would share package state with other builds"
+    )
+    fetch = [s for s in build if "apt-get source" in s]
+    assert len(fetch) == 1 and '"ffmpeg=${FFMPEG_VERSION}"' in fetch[0], fetch
+    # The patch, the version and the build are one chain, in that order.
+    compile_ = [s for s in build if "dpkg-buildpackage" in s]
+    assert len(compile_) == 1, compile_
+    run = compile_[0]
+    assert "|| true" not in run, run
+    order = [
+        "cd ffmpeg && patch -p1 --fuzz=0 < /ffmpeg-eac3-downmix.patch && printf ",
+        "+0subarr1",
+        "&& cp /tmp/changelog debian/changelog && {",
+        "dpkg-buildpackage -B",
+        "&& mkdir /debs",
+    ]
+    at = [run.find(part) for part in order]
+    assert -1 not in at and at == sorted(at), dict(zip(order, at))
+    copied = re.search(r"for p in ([^;]+);", run)
+    assert copied and copied.group(1).split() == NAMES.split(), copied
 
 
 def check_image_uses_it(text):
@@ -57,7 +82,7 @@ def check_image_uses_it(text):
     assert not re.search(r"apt-get install [^&]*\sffmpeg\s", installs[0]), (
         "Ubuntu's own ffmpeg is installed by name"
     )
-    assert not any("from=ffmpeg" in s and s.startswith("COPY") for s in image), (
+    assert not any(s.startswith("COPY") and "--from" in s for s in image), (
         "a COPY would ship the packages in a layer"
     )
 
@@ -84,12 +109,24 @@ def test_the_dockerfile_ships_the_fixed_ffmpeg(check):
     [
         (check_stage, "\nFROM nvidia/", "\nFROM scratch\nFROM nvidia/"),
         (check_stage, "--fuzz=0", "--fuzz=3"),
-        (check_stage, "+subarr", ""),
+        (check_stage, "+0subarr1", ""),
         (check_stage, "ARG FFMPEG_VERSION=", "ARG OTHER="),
+        (check_stage, "ubuntu:24.04@sha256:", "ubuntu:24.04 #"),
+        (check_stage, "ARG FFMPEG_JOBS=\n", "ARG FFMPEG_JOBS=\nARG RELEASE_TAG\n"),
+        (check_stage, "ARG FFMPEG_JOBS=\n", "ARG FFMPEG_JOBS=\nARG APT_REFRESH\n"),
+        (
+            check_stage,
+            "RUN cd ffmpeg",
+            "RUN --mount=type=cache,target=/var/lib/apt cd ffmpeg",
+        ),
+        (check_stage, "downmix.patch \\\n    &&", "downmix.patch ; \\\n   "),
+        (check_stage, 'source -qq "ffmpeg=${FFMPEG_VERSION}"', "source -qq ffmpeg"),
+        (check_image_uses_it, "WORKDIR /subgen", "COPY --from=0 /debs /debs"),
+        (check_an_update_cannot_replace_it, "libswresample4 libswscale7 \\", "\\"),
         (check_image_uses_it, "/debs/*.deb", "ffmpeg"),
         (check_image_uses_it, "/debs/*.deb", "/debs/*.deb ffmpeg"),
         (check_image_uses_it, BIND, "--mount=type=tmpfs,target=/debs"),
-        (check_an_update_cannot_replace_it, "grep -qx 3", "grep -qx 3 || true"),
+        (check_an_update_cannot_replace_it, "grep -qx 9", "grep -qx 9 || true"),
         (check_an_update_cannot_replace_it, "&& dpkg-query", "&& echo dpkg-query"),
     ],
 )

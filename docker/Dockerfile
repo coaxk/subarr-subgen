@@ -29,7 +29,15 @@
 # check in the security upgrade layer below fails the build: set the new version
 # here, and drop the stage once Ubuntu carries the fix. The profiles leave out
 # the tests, the documentation and the -extra libraries, which we do not install.
-FROM ubuntu:24.04 AS ffmpeg
+# Without -extra the packages depend on each other by minimum version, not by exact
+# version, so that check covers all nine. The suffix +0subarr1 sorts above
+# Ubuntu's version and below its later ones, +esm builds included.
+#
+# The base is pinned by digest because this build is not reproducible bit for bit:
+# a moved tag would rebuild the packages, and users would download the apt and
+# venv layers again, about 345 MB (#63). For the same reason no per-release or
+# per-day ARG belongs in this stage.
+FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS ffmpeg
 ARG FFMPEG_VERSION=7:6.1.1-3ubuntu5
 # Empty means every core; set it on a machine that has other work to do.
 ARG FFMPEG_JOBS=
@@ -46,7 +54,7 @@ RUN apt-get source -qq "ffmpeg=${FFMPEG_VERSION}" && mv ffmpeg-*/ ffmpeg
 COPY ffmpeg-eac3-downmix.patch /
 RUN cd ffmpeg \
     && patch -p1 --fuzz=0 < /ffmpeg-eac3-downmix.patch \
-    && printf 'ffmpeg (%s+subarr1) noble; urgency=medium\n\n  * Backport FFmpeg 0e07a70611 (ticket 11321).\n\n -- subarr-subgen <noreply@github.com>  Fri, 01 Jan 2027 00:00:00 +0000\n\n' "${FFMPEG_VERSION}" > /tmp/changelog \
+    && printf 'ffmpeg (%s+0subarr1) noble; urgency=medium\n\n  * Backport FFmpeg 0e07a70611 (ticket 11321).\n\n -- subarr-subgen <noreply@github.com>  Fri, 01 Jan 2027 00:00:00 +0000\n\n' "${FFMPEG_VERSION}" > /tmp/changelog \
     && cat debian/changelog >> /tmp/changelog \
     && cp /tmp/changelog debian/changelog \
     && { DEB_BUILD_OPTIONS="${DEB_BUILD_OPTIONS} parallel=${FFMPEG_JOBS:-$(nproc)}" dpkg-buildpackage -B -uc -us > /tmp/build.log 2>&1 \
@@ -166,7 +174,8 @@ RUN --mount=type=cache,id=noble-apt-cache,target=/var/cache/apt,sharing=locked \
     && apt-get purge -y --auto-remove python3-pip python3-setuptools python3-wheel python3-pkg-resources python3-distutils python3-lib2to3 \
         python3-venv python3.12-venv python3-pip-whl python3-setuptools-whl \
     && rm -rf /var/lib/apt/lists/* \
-    && dpkg-query -W -f='${Version}\n' ffmpeg libavcodec60 libavformat60 | grep -c '+subarr' | grep -qx 3 \
+    && dpkg-query -W -f='${Version}\n' ffmpeg libavcodec60 libavdevice60 libavfilter9 libavformat60 libavutil58 libpostproc57 libswresample4 libswscale7 \
+        | grep -c '+0subarr' | grep -qx 9 \
     && python3 -c "import importlib.util as u; left = [n for n in ('pip', 'setuptools', 'pkg_resources', 'wheel') if u.find_spec(n)]; assert not left, left" \
     && /usr/bin/python3 -c "import importlib.util as u; left = [n for n in ('pip', 'setuptools', 'pkg_resources', 'wheel') if u.find_spec(n)]; assert not left, left"
 
