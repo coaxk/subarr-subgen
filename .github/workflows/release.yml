@@ -175,7 +175,7 @@ jobs:
         # Deliberate keep: the action is SHA-pinned, battle-tested on this exact
         # flow (r1-r8), and swapping the release path for an info-level nit is
         # churn where breakage hurts most. Revisit if the pin ever goes stale.
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5 # zizmor: ignore[superfluous-actions]
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.0.5 # zizmor: ignore[superfluous-actions]
         with:
           tag_name: ${{ steps.version.outputs.tag }}
           name: ${{ steps.version.outputs.tag }}
