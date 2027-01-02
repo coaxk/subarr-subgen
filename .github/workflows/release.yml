@@ -40,7 +40,7 @@ jobs:
       - name: setup python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.11"
+          python-version: "3.12"
 
       - name: apply-patches.sh
         run: bash scripts/apply-patches.sh
@@ -138,6 +138,8 @@ jobs:
           # tree, and the Dockerfile's COPY of it fails the build if it is absent -
           # which is deliberately how a forgotten staging site surfaces.
           cp docker/constraints.txt build/
+          # [#83] The same goes for the ffmpeg patch.
+          cp docker/ffmpeg-eac3-downmix.patch build/
 
       # [#63] Daily value for the Dockerfile's APT_REFRESH, so the security
       # upgrade layer is rebuilt at least once a day even with a warm cache.

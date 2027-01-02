@@ -47,7 +47,10 @@ def _instructions() -> list[str]:
         buf += line
         out.append(buf.strip())
         buf = ""
-    return out
+    # [#83] Only the shipped image: an earlier stage rebuilds ffmpeg and has its
+    # own apt calls (tests/test_ffmpeg_fix.py).
+    froms = [i for i, ins in enumerate(out) if ins.startswith("FROM ")]
+    return out[froms[-1] :]
 
 
 def _index(pred) -> int:
@@ -128,6 +131,7 @@ def test_pip_setuptools_and_wheel_are_purged_by_name_and_checked():
     assert purges[0] > _requirements_run(), (
         "pip must still be there for the requirements install"
     )
+    names = purge.split("apt-get purge", 1)[1].split("&&", 1)[0].split()
     for pkg in (
         "python3-pip",
         "python3-setuptools",
@@ -135,18 +139,33 @@ def test_pip_setuptools_and_wheel_are_purged_by_name_and_checked():
         "python3-pkg-resources",
         "python3-distutils",
         "python3-lib2to3",
+        "python3-venv",
+        "python3.12-venv",
+        "python3-pip-whl",
+        "python3-setuptools-whl",
     ):
-        assert re.search(rf"apt-get purge[^&|;]*\b{pkg}\b", purge), (
-            f"{pkg} is not purged by name"
-        )
+        assert pkg in names, f"{pkg} is not purged by name"
     after = purge.split("apt-get purge", 1)[1]
-    assert "find_spec" in after and "assert not left" in after, (
-        "no check after the purge"
-    )
-    for name in ("pip", "setuptools", "pkg_resources", "wheel"):
-        assert f"'{name}'" in after, (
-            f"the check after the purge does not look for {name}"
+    assert "||" not in after, after
+    steps = [step.strip() for step in after.split("&&")]
+    checks: dict[str, list[str]] = {}
+    for step in steps:
+        for prefix in ("python3 -c", "/usr/bin/python3 -c"):
+            if step.startswith(prefix):
+                checks.setdefault(prefix, []).append(step)
+    for prefix in ("python3 -c", "/usr/bin/python3 -c"):
+        found = checks.get(prefix, [])
+        assert len(found) == 1, (
+            f"expected one `{prefix}` check after the purge: {found}"
         )
+        step = found[0]
+        assert "find_spec" in step and "assert not left" in step, (
+            f"the `{prefix}` check after the purge is incomplete: {step}"
+        )
+        for name in ("pip", "setuptools", "pkg_resources", "wheel"):
+            assert f"'{name}'" in step, (
+                f"the `{prefix}` check after the purge does not look for {name}"
+            )
     later = [
         s
         for s in ins[purges[0] + 1 :]

@@ -21,11 +21,10 @@ if [[ -z "$IMG" ]]; then
 fi
 
 # pip is purged from the shipped image, so importlib.metadata does the reading.
-# Ranking by sys.path matters whenever a package is installed twice (an apt copy
-# under /usr/lib shadowed by a pip copy under /usr/local): only the first one on
-# sys.path imports, and taking whatever importlib.metadata yields last would pin
-# the shadowed one. Up to r22 that was setuptools (apt 59.6.0, pip 84.0.0); the
-# image now ships neither.
+# `python3` is the venv's (/opt/venv), which does not see the system packages.
+# Ranking by sys.path still matters if a package is ever installed twice: only
+# the first one on sys.path imports, and taking whatever importlib.metadata
+# yields last would pin the shadowed one.
 docker run --rm --entrypoint python3 "$IMG" -c '
 import sys
 from importlib.metadata import distributions

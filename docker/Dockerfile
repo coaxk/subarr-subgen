@@ -18,17 +18,70 @@
 #
 # Same deps, same entrypoint, same CMD — drop-in.
 
+# [#83] Ubuntu 24.04 ships ffmpeg 6.1.1, which decodes E-AC3 7.1 wrongly: short
+# bursts of one channel land in another, the centre channel included (FFmpeg
+# ticket 11321). Measured 2027-01-02 on a real film: 17% of the words changed
+# against the 22.04 image, 2 to 5% from rounding noise alone. Fixed upstream in
+# 7.1.1 by one line; no 6.1 release has it. So this stage rebuilds Ubuntu's own
+# package, same options, with that line. Nothing else of the stage is shipped.
+#
+# The version is pinned on purpose. When Ubuntu publishes a newer ffmpeg, the
+# check in the security upgrade layer below fails the build: set the new version
+# here, and drop the stage once Ubuntu carries the fix. The profiles leave out
+# the tests, the documentation and the -extra libraries, which we do not install.
+# Without -extra the packages depend on each other by minimum version, not by exact
+# version, so that check covers all nine. The suffix +0subarr1 sorts above
+# Ubuntu's version and below its later ones, +esm builds included.
+#
+# The base is pinned by digest because this build is not reproducible bit for bit:
+# a moved tag would rebuild the packages, and users would download the apt and
+# venv layers again, about 345 MB (#63). For the same reason no per-release or
+# per-day ARG belongs in this stage.
+FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS ffmpeg
+ARG FFMPEG_VERSION=7:6.1.1-3ubuntu5
+# Empty means every core; set it on a machine that has other work to do.
+ARG FFMPEG_JOBS=
+ENV DEBIAN_FRONTEND=noninteractive \
+    DEB_BUILD_PROFILES="nocheck nodoc pkg.ffmpeg.noextra" \
+    DEB_BUILD_OPTIONS="nocheck nodoc noautodbgsym"
+RUN sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.sources \
+    && apt-get update -qq \
+    && apt-get install -y -qq --no-install-recommends dpkg-dev > /dev/null \
+    && apt-get build-dep -y -qq --no-install-recommends \
+        -P nocheck,nodoc,pkg.ffmpeg.noextra "ffmpeg=${FFMPEG_VERSION}" > /dev/null
+WORKDIR /src
+RUN apt-get source -qq "ffmpeg=${FFMPEG_VERSION}" && mv ffmpeg-*/ ffmpeg
+COPY ffmpeg-eac3-downmix.patch /
+RUN cd ffmpeg \
+    && patch -p1 --fuzz=0 < /ffmpeg-eac3-downmix.patch \
+    && printf 'ffmpeg (%s+0subarr1) noble; urgency=medium\n\n  * Backport FFmpeg 0e07a70611 (ticket 11321).\n\n -- subarr-subgen <noreply@github.com>  Fri, 01 Jan 2027 00:00:00 +0000\n\n' "${FFMPEG_VERSION}" > /tmp/changelog \
+    && cat debian/changelog >> /tmp/changelog \
+    && cp /tmp/changelog debian/changelog \
+    && { DEB_BUILD_OPTIONS="${DEB_BUILD_OPTIONS} parallel=${FFMPEG_JOBS:-$(nproc)}" dpkg-buildpackage -B -uc -us > /tmp/build.log 2>&1 \
+        || { tail -60 /tmp/build.log; exit 1; }; } \
+    && mkdir /debs \
+    && for p in ffmpeg libavcodec60 libavdevice60 libavfilter9 libavformat60 libavutil58 libpostproc57 libswresample4 libswscale7; do \
+        cp "../${p}_"*.deb /debs/ || exit 1; done \
+    && ls -l /debs
+
 # CUDA 12.8 base (was 12.3.2-base): CUDA 12.3's cuBLAS has no sm_120 kernels, so
 # every transcription fails with CUBLAS_STATUS_NOT_SUPPORTED on NVIDIA Blackwell
 # / RTX 50xx GPUs (#163) — CTranslate2 4.5+ has the Blackwell kernels but the
 # cuBLAS underneath was too old. 12.8 ships sm_120 cuBLAS; the cudnn-runtime
 # flavour also bundles cuBLAS + cuDNN at the matching version (the old -base
-# relied on whatever cuBLAS happened to be present). Kept on ubuntu22.04
-# (python3.10) to minimise the blast radius.
+# relied on whatever cuBLAS happened to be present).
 # [#27] 12.8 -> 12.9 was made for torch's cu129 wheels. The image no longer
 # ships torch (see NO TORCH below); the base stays at 12.9.1 because that is
 # the cuBLAS and cuDNN pair the GPU checks ran on.
-FROM nvidia/cuda:12.9.1-cudnn-runtime-ubuntu22.04
+# [#83] ubuntu22.04 (Python 3.10) -> ubuntu24.04 (Python 3.12), same CUDA 12.9.1:
+# every filelock release that fixes CVE-2026-112940 needs Python 3.11 or newer.
+FROM nvidia/cuda:12.9.1-cudnn-runtime-ubuntu24.04
+
+# [#83] The Python packages live in a venv: Ubuntu 24.04 refuses a plain
+# `pip install` into the system Python. This PATH makes `python3` the venv's in
+# every later RUN, in CMD and in `docker exec`. Until the venv exists it is the
+# system one.
+ENV PATH=/opt/venv/bin:$PATH
 
 # [#63] LAYER ORDER IS A DOWNLOAD-SIZE DECISION. Every layer below a changed
 # instruction is rebuilt and becomes a NEW blob users must pull. Until r10 the
@@ -41,10 +94,18 @@ FROM nvidia/cuda:12.9.1-cudnn-runtime-ubuntu22.04
 
 # Apt packages — installed, NOT upgraded here. The upgrade lives in its own
 # later layer so refreshing security patches never rebuilds the package layers.
-RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
-    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+#
+# [#83] The cache mounts carry an id per Ubuntu release. The default id is the
+# path, so a machine that built the 22.04 image would hand its package state to
+# this build. The base also ships a user `ubuntu` with uid and gid 1000, and
+# entrypoint.sh creates a user only when the uid is free: with PUID=1000
+# PGID=100 files would get group 1000. A base without that user fails the build.
+RUN --mount=type=cache,id=noble-apt-cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=noble-apt-lib,target=/var/lib/apt,sharing=locked \
+    --mount=type=bind,from=ffmpeg,source=/debs,target=/debs \
     apt-get update && apt-get install -y --no-install-recommends \
-        ffmpeg python3 python3-pip curl gosu tzdata
+        /debs/*.deb python3 python3-venv curl gosu tzdata \
+    && userdel -r ubuntu
 
 # NO TORCH (2026-12-08, upstream 2026.12.4). Upstream dropped stable-ts, the only
 # thing here that needed torch and torchaudio, and its requirements no longer
@@ -74,7 +135,10 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
 # constraints.txt cannot quietly go back to building unpinned.
 COPY requirements.txt constraints.txt /
 RUN --mount=type=cache,target=/root/.cache/pip \
-    python3 -m pip install -U -r /requirements.txt -c /constraints.txt
+    /usr/bin/python3 -m venv /opt/venv \
+    && python3 -m pip install -U -r /requirements.txt -c /constraints.txt \
+    && python3 -m pip check \
+    && python3 -m pip uninstall -y pip
 
 # Refuse to build an image that cannot run subgen, or one that grew torch back.
 # A dependency that starts pulling torch would add about 4 GB without a word;
@@ -94,23 +158,26 @@ assert u.find_spec('stable_whisper') is None, 'stable_whisper is installed'"
 # date passed by every build; the `echo` that REFERENCES it is what makes a new
 # date a cache miss. It looks like dead weight. It is not.
 #
-# pip and everything apt installed with it (setuptools, pkg-resources, wheel,
-# distutils, lib2to3) are purged BY NAME. `--auto-remove` alone is not
+# pip and everything apt can install with it (setuptools, pkg-resources, wheel,
+# distutils, lib2to3, and the venv packages with their bundled wheels) are purged
+# BY NAME; names that are not installed are skipped. `--auto-remove` alone is not
 # enough: apt keeps its auto-installed marks in /var/lib/apt/extended_states,
-# and /var/lib/apt is a cache mount shared between builds, so whether jammy's
-# setuptools 59.6.0 and wheel 0.37.1 left with python3-pip depended on what an
-# earlier build had left in the cache (two local builds of the same Dockerfile
-# on 2026-12-08: one image without them, one with). Nothing shadows the apt
-# setuptools now that torch's pip-installed copy is gone, so it must not ship.
-# The python3 check fails a build that still has any of them.
+# and /var/lib/apt is a cache mount shared between builds, so on 2026-12-08 one
+# of two local builds of the same Dockerfile still had setuptools and wheel.
+# The venv's own pip is uninstalled in the requirements layer. The checks fail a
+# build where the venv or the system Python can still import any of them.
 ARG APT_REFRESH=0
-RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
-    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+RUN --mount=type=cache,id=noble-apt-cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=noble-apt-lib,target=/var/lib/apt,sharing=locked \
     echo "apt-refresh=${APT_REFRESH}" \
     && apt-get update && apt-get upgrade -y \
     && apt-get purge -y --auto-remove python3-pip python3-setuptools python3-wheel python3-pkg-resources python3-distutils python3-lib2to3 \
+        python3-venv python3.12-venv python3-pip-whl python3-setuptools-whl \
     && rm -rf /var/lib/apt/lists/* \
-    && python3 -c "import importlib.util as u; left = [n for n in ('pip', 'setuptools', 'pkg_resources', 'wheel') if u.find_spec(n)]; assert not left, left"
+    && dpkg-query -W -f='${Version}\n' ffmpeg libavcodec60 libavdevice60 libavfilter9 libavformat60 libavutil58 libpostproc57 libswresample4 libswscale7 \
+        | grep -c '+0subarr' | grep -qx 9 \
+    && python3 -c "import importlib.util as u; left = [n for n in ('pip', 'setuptools', 'pkg_resources', 'wheel') if u.find_spec(n)]; assert not left, left" \
+    && /usr/bin/python3 -c "import importlib.util as u; left = [n for n in ('pip', 'setuptools', 'pkg_resources', 'wheel') if u.find_spec(n)]; assert not left, left"
 
 WORKDIR /subgen
 
