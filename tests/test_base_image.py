@@ -77,6 +77,11 @@ def check_venv(instructions):
     envs = [i for i, s in enumerate(instructions) if s == VENV_ENV]
     assert len(envs) == 1, f"expected exactly one `{VENV_ENV}`, got {len(envs)}"
     assert envs[0] < runs[0], "the venv PATH ENV must come before the first RUN"
+    for ins in instructions:
+        if ins.split()[0] == "ENV" and ins != VENV_ENV:
+            assert not re.search(r"\sPATH[= ]", ins), f"a second ENV sets PATH: {ins}"
+        assert "PIP_BREAK_SYSTEM_PACKAGES" not in ins, ins
+        assert "--system-site-packages" not in ins, ins
     steps = [step.strip() for step in _requirements_run(instructions).split("&&")]
     venv = [i for i, step in enumerate(steps) if VENV_STEP in step]
     install = [i for i, step in enumerate(steps) if "pip install" in step]
@@ -198,6 +203,24 @@ def test_t2_the_python_packages_live_in_a_venv():
     )
     with pytest.raises(AssertionError):
         check_venv(_instructions(unguarded))
+
+
+def test_t2_nothing_later_undoes_the_venv():
+    text = _read(DOCKERFILE)
+    last = 'CMD ["python3", "launcher.py"]'
+    for extra in (
+        "ENV PATH=/usr/bin:$PATH",
+        "ENV PATH /usr/bin:$PATH",
+        "ENV FOO=1 PATH=/usr/bin:$PATH",
+        "ENV PIP_BREAK_SYSTEM_PACKAGES=1",
+    ):
+        with pytest.raises(AssertionError):
+            check_venv(_instructions(_replace(text, (last, extra + "\n" + last))))
+    shared = _replace(text, (VENV_STEP, VENV_STEP + " --system-site-packages"))
+    with pytest.raises(AssertionError):
+        check_venv(_instructions(shared))
+    # other names that end in PATH stay allowed
+    check_venv(_instructions(_replace(text, (last, "ENV MODEL_PATH=/x\n" + last))))
 
 
 def test_t3_pip_leaves_in_its_own_layer():
