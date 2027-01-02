@@ -47,7 +47,10 @@ def _instructions() -> list[str]:
         buf += line
         out.append(buf.strip())
         buf = ""
-    return out
+    # [#83] Only the shipped image: an earlier stage rebuilds ffmpeg and has its
+    # own apt calls (tests/test_ffmpeg_fix.py).
+    froms = [i for i, ins in enumerate(out) if ins.startswith("FROM ")]
+    return out[froms[-1] :]
 
 
 def _index(pred) -> int:

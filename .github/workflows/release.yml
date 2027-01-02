@@ -138,6 +138,8 @@ jobs:
           # tree, and the Dockerfile's COPY of it fails the build if it is absent -
           # which is deliberately how a forgotten staging site surfaces.
           cp docker/constraints.txt build/
+          # [#83] The same goes for the ffmpeg patch.
+          cp docker/ffmpeg-eac3-downmix.patch build/
 
       # [#63] Daily value for the Dockerfile's APT_REFRESH, so the security
       # upgrade layer is rebuilt at least once a day even with a warm cache.

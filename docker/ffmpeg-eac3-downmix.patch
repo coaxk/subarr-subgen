@@ -1,0 +1,27 @@
+From 0e07a70611dc109f4e84895ffc79827a91edc045
+From: James Almer <jamrial@gmail.com>
+Subject: avcodec/ac3dec: fix downmix logic for eac3
+
+Ensure downmixed is only set once during init, as it used to be.
+
+Fixes a regression since acbb2777e28c.
+Fixes ticket #11321
+
+--- a/libavcodec/ac3dec.c
++++ b/libavcodec/ac3dec.c
+@@ -199,7 +199,6 @@
+         av_channel_layout_uninit(&avctx->ch_layout);
+         avctx->ch_layout = (AVChannelLayout)AV_CHANNEL_LAYOUT_STEREO;
+     }
+-    s->downmixed = 1;
+ }
+ 
+ /**
+@@ -241,6 +240,7 @@
+         avctx->sample_fmt = AV_SAMPLE_FMT_FLTP;
+ 
+     ac3_downmix(avctx);
++    s->downmixed = 1;
+ 
+     for (i = 0; i < AC3_MAX_CHANNELS; i++) {
+         s->xcfptr[i] = s->transform_coeffs[i];

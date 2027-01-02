@@ -18,6 +18,44 @@
 #
 # Same deps, same entrypoint, same CMD — drop-in.
 
+# [#83] Ubuntu 24.04 ships ffmpeg 6.1.1, which decodes E-AC3 7.1 wrongly: short
+# bursts of one channel land in another, the centre channel included (FFmpeg
+# ticket 11321). Measured 2027-01-02 on a real film: 17% of the words changed
+# against the 22.04 image, 2 to 5% from rounding noise alone. Fixed upstream in
+# 7.1.1 by one line; no 6.1 release has it. So this stage rebuilds Ubuntu's own
+# package, same options, with that line. Nothing else of the stage is shipped.
+#
+# The version is pinned on purpose. When Ubuntu publishes a newer ffmpeg, the
+# check in the security upgrade layer below fails the build: set the new version
+# here, and drop the stage once Ubuntu carries the fix. The profiles leave out
+# the tests, the documentation and the -extra libraries, which we do not install.
+FROM ubuntu:24.04 AS ffmpeg
+ARG FFMPEG_VERSION=7:6.1.1-3ubuntu5
+# Empty means every core; set it on a machine that has other work to do.
+ARG FFMPEG_JOBS=
+ENV DEBIAN_FRONTEND=noninteractive \
+    DEB_BUILD_PROFILES="nocheck nodoc pkg.ffmpeg.noextra" \
+    DEB_BUILD_OPTIONS="nocheck nodoc noautodbgsym"
+RUN sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.sources \
+    && apt-get update -qq \
+    && apt-get install -y -qq --no-install-recommends dpkg-dev > /dev/null \
+    && apt-get build-dep -y -qq --no-install-recommends \
+        -P nocheck,nodoc,pkg.ffmpeg.noextra "ffmpeg=${FFMPEG_VERSION}" > /dev/null
+WORKDIR /src
+RUN apt-get source -qq "ffmpeg=${FFMPEG_VERSION}" && mv ffmpeg-*/ ffmpeg
+COPY ffmpeg-eac3-downmix.patch /
+RUN cd ffmpeg \
+    && patch -p1 --fuzz=0 < /ffmpeg-eac3-downmix.patch \
+    && printf 'ffmpeg (%s+subarr1) noble; urgency=medium\n\n  * Backport FFmpeg 0e07a70611 (ticket 11321).\n\n -- subarr-subgen <noreply@github.com>  Fri, 01 Jan 2027 00:00:00 +0000\n\n' "${FFMPEG_VERSION}" > /tmp/changelog \
+    && cat debian/changelog >> /tmp/changelog \
+    && cp /tmp/changelog debian/changelog \
+    && { DEB_BUILD_OPTIONS="${DEB_BUILD_OPTIONS} parallel=${FFMPEG_JOBS:-$(nproc)}" dpkg-buildpackage -B -uc -us > /tmp/build.log 2>&1 \
+        || { tail -60 /tmp/build.log; exit 1; }; } \
+    && mkdir /debs \
+    && for p in ffmpeg libavcodec60 libavdevice60 libavfilter9 libavformat60 libavutil58 libpostproc57 libswresample4 libswscale7; do \
+        cp "../${p}_"*.deb /debs/ || exit 1; done \
+    && ls -l /debs
+
 # CUDA 12.8 base (was 12.3.2-base): CUDA 12.3's cuBLAS has no sm_120 kernels, so
 # every transcription fails with CUBLAS_STATUS_NOT_SUPPORTED on NVIDIA Blackwell
 # / RTX 50xx GPUs (#163) — CTranslate2 4.5+ has the Blackwell kernels but the
@@ -56,8 +94,9 @@ ENV PATH=/opt/venv/bin:$PATH
 # PGID=100 files would get group 1000. A base without that user fails the build.
 RUN --mount=type=cache,id=noble-apt-cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,id=noble-apt-lib,target=/var/lib/apt,sharing=locked \
+    --mount=type=bind,from=ffmpeg,source=/debs,target=/debs \
     apt-get update && apt-get install -y --no-install-recommends \
-        ffmpeg python3 python3-venv curl gosu tzdata \
+        /debs/*.deb python3 python3-venv curl gosu tzdata \
     && userdel -r ubuntu
 
 # NO TORCH (2026-12-08, upstream 2026.12.4). Upstream dropped stable-ts, the only
@@ -127,6 +166,7 @@ RUN --mount=type=cache,id=noble-apt-cache,target=/var/cache/apt,sharing=locked \
     && apt-get purge -y --auto-remove python3-pip python3-setuptools python3-wheel python3-pkg-resources python3-distutils python3-lib2to3 \
         python3-venv python3.12-venv python3-pip-whl python3-setuptools-whl \
     && rm -rf /var/lib/apt/lists/* \
+    && dpkg-query -W -f='${Version}\n' ffmpeg libavcodec60 libavformat60 | grep -c '+subarr' | grep -qx 3 \
     && python3 -c "import importlib.util as u; left = [n for n in ('pip', 'setuptools', 'pkg_resources', 'wheel') if u.find_spec(n)]; assert not left, left" \
     && /usr/bin/python3 -c "import importlib.util as u; left = [n for n in ('pip', 'setuptools', 'pkg_resources', 'wheel') if u.find_spec(n)]; assert not left, left"
 

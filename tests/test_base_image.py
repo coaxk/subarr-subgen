@@ -40,7 +40,10 @@ def _instructions(text: str) -> list[str]:
         buf += line
         out.append(buf.strip())
         buf = ""
-    return out
+    # [#83] Only the shipped image: an earlier stage rebuilds ffmpeg and has its
+    # own apt calls (tests/test_ffmpeg_fix.py).
+    froms = [i for i, ins in enumerate(out) if ins.startswith("FROM ")]
+    return out[froms[-1] :]
 
 
 def _read(path: Path) -> str:
@@ -67,7 +70,9 @@ def _requirements_run(instructions: list[str]) -> str:
 
 def check_base(instructions):
     froms = [s for s in instructions if s.split()[0] == "FROM"]
-    assert len(froms) == 1, f"expected exactly one FROM, got {froms}"
+    assert len(froms) == 1, (
+        f"expected exactly one FROM in the shipped stage, got {froms}"
+    )
     assert froms[0] == BASE, froms[0]
 
 
@@ -170,9 +175,7 @@ def test_t1_the_base_image_is_ubuntu_24_04():
     with pytest.raises(AssertionError):
         check_base(_instructions(old_tag))
 
-    second = _replace(text, (BASE, BASE + "\n" + BASE))
-    with pytest.raises(AssertionError):
-        check_base(_instructions(second))
+    # A third stage is refused in tests/test_ffmpeg_fix.py.
 
 
 def test_t2_the_python_packages_live_in_a_venv():

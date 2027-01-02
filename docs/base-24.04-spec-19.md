@@ -45,6 +45,14 @@ with the published r3.
 4. **No other version moves.** numpy 2.2.6 and onnxruntime 1.23.2 stay although Python 3.12 allows newer ones, and
    watchdog stays at 6.0.0 (the port moves it). One change per release keeps the gate readable.
 5. **`filelock==4.7.0`.** 4.2.1 fixes the HIGH finding, 4.3.0 the moderate and low ones that followed.
+6. **Ubuntu's ffmpeg, rebuilt with one upstream line** (added 2027-01-02 after the gate, decided by Judd). ffmpeg
+   6.1.1 decodes E-AC3 7.1 wrongly (FFmpeg ticket 11321, a regression after 5.1, fixed in 7.1.1 by 0e07a70611; no
+   6.1 release has it). subgen decodes with ffmpeg only when a file has more than one audio track; other files go
+   through PyAV. On the one such film in a sample of 200, 17.3% of the words changed against r3, and 2.3 to 5.1%
+   from one-step rounding or noise alone. A separate build stage rebuilds the Ubuntu package with the same options
+   and version suffix `+subarr1`; the image installs those packages from a bind mount. The Ubuntu version is pinned
+   and the security `RUN` fails the build when an update replaces the packages. Cost: about 10 minutes for a build
+   without a cache. Drop the stage when the base carries ffmpeg 7.1.1 or newer.
 
 ## 3. `docker/Dockerfile`
 
@@ -102,6 +110,8 @@ Each is written first and seen red on the current Dockerfile, or on a copy with 
 | T7 constraints | `filelock==4.7.0`; no `exceptiongroup` | current file |
 | T8 exception gone | `.trivyignore.yaml` exists, since `security.yml` names it, and holds no `filelock` and no `expired_at` | current file |
 
+`tests/test_ffmpeg_fix.py` locks decision 6. Both older files now read the last stage of the Dockerfile only.
+
 All other tests in `tests/test_dockerfile_layers.py` pass **unchanged**. Needing to edit one is a reason to stop and report.
 
 ## 6. Image checks and gate
@@ -126,6 +136,10 @@ with their own network and model volume. `subgen-next` and its volume are not to
    E-AC3, DTS, TrueHD and AAC tracks, copied without re-encoding to a scratch folder and sent through `/batch`, task
    `translate` as on `subgen-next`. r3 twice, the candidate once. Bar: same cues with the same text, start and end
    times within 0.05 s. If the two r3 runs differ from each other, that is reported and the bar is their own spread.
+   **Corrected 2027-01-02:** clips with one audio track never reach ffmpeg, so the same clips are also run with the
+   track twice, plus four 10-minute parts of a 7.1 E-AC3 film, and the log must say `Using audio track` for each.
+   Identical text is not reachable on that route: one-step noise on r3's own audio changes 1.2 to 6.1% of the words.
+   The bar there: no sample more than 1 step from r3, and no more words changed than that noise changes.
    **A missed bar here or in check 3 stops the release:** explain it, score it with D6 (share of cues over 25 CPS,
    +2.0pp; 35 clips, one is excluded in `score.py`), and Judd decides.
 5. **Upgrade and way back.** Start the candidate, then r3 again, on a **copy** of the live model volume: it holds the
